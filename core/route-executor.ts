@@ -24,6 +24,9 @@ export type RouteQuotaAcquire =
   | { ok: true }
   | { ok: false; reason: "quota" | "quota-probe"; scope: string; until?: number };
 
+/** What recordFailure reports back to the executor. */
+export type RouteFailureOutcome = { quotaScope?: string };
+
 export type RouteAttemptRoute<TModel> = {
   routeKey: string;
   routeLabel: string;
@@ -52,7 +55,13 @@ export type RouteAttemptDependencies<TModel, TModelConfig, TConfig> = {
     onCommit: () => void,
   ) => Promise<RelayProviderStreamResult>;
   recordLatency: (stateModelId: string, routeKey: string, latencyMs: number) => void;
-  recordFailure: (stateModelId: string, routeKey: string, error: string, config: TConfig, modelConfig: TModelConfig, details?: FailureClassification) => void;
+  /**
+   * Returns `{ quotaScope }` when a provider quota scope now actively blocks this route (the
+   * failure was handled by quota cooldowns). Only then does the failure bypass the circuit
+   * breaker and health; any other failure, including a quota-class one with quota disabled
+   * or without a recorded scope, counts exactly as before (L1).
+   */
+  recordFailure: (stateModelId: string, routeKey: string, error: string, config: TConfig, modelConfig: TModelConfig, details?: FailureClassification) => void | RouteFailureOutcome;
   updateHealth: (stateModelId: string, routeKey: string, healthy: boolean) => void;
   recordCircuit: (stateModelId: string, routeKey: string, success: boolean) => void;
   releaseCircuit: (stateModelId: string, routeKey: string) => void;
@@ -139,9 +148,10 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
       deps.releaseCircuit(stateModelId, routeKey);
     } else {
       const details = structuredFailure(err);
-      if (details.status !== undefined || details.retryAt !== undefined || (err as any)?.code || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted') deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details);
-      else deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
-      recordUnhealthy(deps, stateModelId, routeKey, details);
+      const outcome = details.status !== undefined || details.retryAt !== undefined || (err as any)?.code || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted'
+        ? deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details)
+        : deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
+      recordUnhealthy(deps, stateModelId, routeKey, outcome);
     }
     return { status: "failed", error, aborted, committed: false };
   }
@@ -167,25 +177,30 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
     deps.releaseCircuit(stateModelId, routeKey);
   } else {
     const details = (relayResult as any).details as FailureClassification | undefined;
-    if (details && (details.status !== undefined || details.retryAt !== undefined || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted')) deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details);
-    else deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
-    recordUnhealthy(deps, stateModelId, routeKey, details);
+    const outcome = details && (details.status !== undefined || details.retryAt !== undefined || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted')
+      ? deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details)
+      : deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
+    recordUnhealthy(deps, stateModelId, routeKey, outcome);
   }
   return { status: "failed", error, aborted, committed };
 }
 
 /**
- * A provider quota is not route ill-health: release a half-open slot instead
- * of reopening the circuit, and leave health untouched, so the route returns
- * promptly at the quota reset.
+ * A provider quota that quota cooldowns now track (an active scope blocks the
+ * route) is not route ill-health: release a half-open slot instead of
+ * reopening the circuit, and leave health untouched, so the route returns
+ * promptly at the quota reset. Every other failure, including a quota-class
+ * failure with quota disabled or without a recorded scope (OpenAI
+ * `insufficient_quota` with no reset), counts toward health and the circuit
+ * exactly as before #13 (L1).
  */
 function recordUnhealthy<TModel, TModelConfig, TConfig>(
   deps: RouteAttemptDependencies<TModel, TModelConfig, TConfig>,
   stateModelId: string,
   routeKey: string,
-  details: FailureClassification | undefined,
+  outcome: void | RouteFailureOutcome,
 ): void {
-  if (details?.kind === 'quota-exhausted') {
+  if (outcome && outcome.quotaScope) {
     deps.releaseCircuit(stateModelId, routeKey);
     return;
   }

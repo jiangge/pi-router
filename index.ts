@@ -4839,6 +4839,8 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
           }
         }
         recordFailure(stateModelId, routeKey, error, config, modelConfig, effectiveDetails, quotaScope);
+        // L1: only a failure an active quota scope now covers bypasses the circuit and health.
+        return quotaScope ? { quotaScope: quotaScope.scope } : undefined;
       },
       updateHealth: updateHealthStatus,
       recordCircuit: recordCircuitOutcome,

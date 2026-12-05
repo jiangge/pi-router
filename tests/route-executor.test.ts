@@ -256,7 +256,8 @@ describe('route executor', () => {
     it('a quota failure on a half-open circuit releases the slot instead of reopening (M-1)', async () => {
       const breaker: CircuitBreaker = { circuits: new Map([['k', { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 }]]), failureThreshold: 5, resetTimeoutMs: 120_000, enabled: true };
       const updateHealth = vi.fn();
-      const recordFailure = vi.fn();
+      // recordFailure reports the active quota scope that now covers the route.
+      const recordFailure = vi.fn(() => ({ quotaScope: 'account:provider:claude-bridge' }));
       const result = await executeRouteAttempt(params(), deps({
         canAttempt: () => canAttemptCircuit(breaker, 'k'),
         forward: () => quotaErrorStream(),
@@ -273,13 +274,39 @@ describe('route executor', () => {
     });
 
     it('the synchronous forward() throw path also releases and forwards quota details (L4-8)', async () => {
-      const d = deps({ forward: () => { throw new Error('You have hit your ChatGPT usage limit (plus plan). Try again in ~5 min.'); } });
+      const d = deps({
+        forward: () => { throw new Error('You have hit your ChatGPT usage limit (plus plan). Try again in ~5 min.'); },
+        recordFailure: vi.fn(() => ({ quotaScope: 'account:provider:openai-codex' })),
+      });
       const result = await executeRouteAttempt(params(), d);
       expect(result.status).toBe('failed');
       expect(d.releaseCircuit).toHaveBeenCalled();
       expect(d.recordCircuit).not.toHaveBeenCalled();
       expect(d.updateHealth).not.toHaveBeenCalled();
       expect(d.recordFailure.mock.calls[0][5]).toMatchObject({ kind: 'quota-exhausted', retryAt: expect.any(Number) });
+    });
+
+    it('a quota-class failure no quota scope covers counts toward health and the circuit as on master (L1)', async () => {
+      // Quota disabled, or OpenAI insufficient_quota with no reset: recordFailure reports no scope.
+      for (const forward of [
+        () => quotaErrorStream(),
+        () => quotaErrorStream('429 insufficient_quota: You exceeded your current quota'),
+        () => { throw Object.assign(new Error('You exceeded your current quota'), { code: 'insufficient_quota', status: 429 }); },
+      ]) {
+        const breaker: CircuitBreaker = { circuits: new Map(), failureThreshold: 1, resetTimeoutMs: 120_000, enabled: true };
+        const d = deps({
+          forward,
+          recordFailure: vi.fn(() => undefined),
+          recordCircuit: vi.fn((_m: string, _r: string, ok: boolean) => recordCircuitResult(breaker, 'k', ok)),
+        });
+        const result = await executeRouteAttempt(params(), d);
+        expect(result.status).toBe('failed');
+        expect(d.recordFailure.mock.calls[0][5]).toMatchObject({ kind: 'quota-exhausted' });
+        expect(d.updateHealth).toHaveBeenCalledWith('expert', 'claude-bridge#claude-opus-5-5', false);
+        expect(d.recordCircuit).toHaveBeenCalledWith('expert', 'claude-bridge#claude-opus-5-5', false);
+        expect(d.releaseCircuit).not.toHaveBeenCalled();
+        expect(breaker.circuits.get('k')?.state).toBe('open');
+      }
     });
 
     it('non-quota failures still count toward health and the circuit', async () => {
