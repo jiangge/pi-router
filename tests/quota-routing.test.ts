@@ -9,24 +9,28 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/compat';
 import {
+  __internalQuotaTestHooks,
   __testCreateRouterState,
-  __testExecuteRouteAttempt,
-  __testGetQuotaStore,
   __testLoadConfig,
   __testResetInternalState,
   __testRunWithRouterState,
   __testSaveConfig,
   __testSetCurrentModelRegistry,
   __testSetPiConfigDir,
-  __testSetQuotaStorePath,
   buildModelMap,
   createGroupStream,
   determineChannelOrder,
-  probeChannel,
   resetRoutingPointer,
   routeRequest,
-  routerHandler,
 } from '../index.js';
+
+const {
+  executeRouteAttempt: __testExecuteRouteAttempt,
+  getQuotaStore: __testGetQuotaStore,
+  setQuotaStorePath: __testSetQuotaStorePath,
+  probeChannel,
+  routerHandler,
+} = __internalQuotaTestHooks;
 import { QuotaCooldownStore, __resetQuotaStoresForTest } from '../core/quota-cooldown.js';
 
 /** H1: makes renameSync onto the quota file fail (Windows EPERM/EBUSY, a full disk). Off by default. */
@@ -725,7 +729,7 @@ describe('diagnostics, commands and probes', () => {
     expect(list.notes[0]).toContain(`${ACCOUNT}: blocked`);
     const clear = ctx();
     await __testRunWithRouterState(state, () => routerHandler(`quota clear ${ACCOUNT}`, clear));
-    expect(clear.notes[0]).toMatch(/Quota cooldowns cleared: account:provider:claude-bridge\nAlias cooldowns removed: 1/);
+    expect(clear.notes[0]).toMatch(/Quota cooldowns cleared: account:provider:claude-bridge\nAlias cooldowns removed \(this process only\): 1/);
     expect(store().scopeState(ACCOUNT).state).toBe('absent');
     expect(state.cooldowns.has('expert@claude-bridge#claude-opus-5-5')).toBe(false);
   });

@@ -2903,7 +2903,11 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
 
 }
 
-/** Configured routes (alias@routeKey) that a quota scope blocks. */
+/**
+ * Configured routes (alias@routeKey) that a quota scope blocks. Uses the route entry's
+ * `channel` as the provider (as probeChannel does); for every normal config the
+ * channel is the upstream model's provider, so this matches the scopes routing derives.
+ */
 function routesInQuotaScope(config: RouterConfig, scope: string): Array<{ modelId: string; routeKey: string }> {
   const settings = getQuotaSettings(config);
   const routes: Array<{ modelId: string; routeKey: string }> = [];
@@ -2943,7 +2947,11 @@ function formatQuotaCooldownLines(config: RouterConfig): string[] {
   return lines;
 }
 
-/** `/router quota clear <scope|all>`: tombstones plus the alias cooldowns of routes in that scope (L-6). */
+/**
+ * `/router quota clear <scope|all>`: tombstones plus the alias cooldowns of routes in that scope (L-6).
+ * The tombstones are shared with every process; alias cooldowns are in-memory, so only this
+ * process's are removed (others expire on their own, at most `cooldownMs` later).
+ */
 function clearQuotaScopes(config: RouterConfig, target: string): { scopes: string[]; cooldownsCleared: number } {
   const runtime = getQuotaRuntime(config) ?? { store: getQuotaStore(getQuotaStorePath()), settings: getQuotaSettings(config) };
   const all = runtime.store.entries().map(entry => entry.scope);
@@ -3156,7 +3164,7 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
       }
       const result = clearQuotaScopes(config, target === "ALL" ? "all" : target);
       ctx.ui.notify(result.scopes.length
-        ? `Quota cooldowns cleared: ${result.scopes.join(", ")}\nAlias cooldowns removed: ${result.cooldownsCleared}`
+        ? `Quota cooldowns cleared: ${result.scopes.join(", ")}\nAlias cooldowns removed (this process only): ${result.cooldownsCleared}`
         : `No quota cooldown matches "${target}". Run /router quota to list scopes.`, "info");
       return;
     }
@@ -6827,7 +6835,8 @@ async function probeChannel(
   
   // Never spend a probe (or Extra Usage) on a quota-blocked account. Checked
   // before canAttemptChannel, which can take the half-open slot. Probes never
-  // acquire or resolve a quota lease.
+  // acquire or resolve a quota lease. The route entry's channel stands in for
+  // the upstream provider here; they are identical for every normal config.
   const quotaBlock = getRouteQuotaBlock(config, { provider: channel, id: routeEntry.upstreamModelId });
   if (quotaBlock) {
     debugLog(`[pi-router] Skipping probe for ${key} (quota scope ${quotaBlock.scope}${quotaBlock.kind === 'probe' ? ', probe in progress' : ''})`);
@@ -7118,6 +7127,21 @@ function __testGetQuotaStorePath(): string {
   return getQuotaStorePath();
 }
 
+/**
+ * @internal Test-only hooks for the quota cooldown suites. Not part of the
+ * public API: stripped from the published type declarations (`stripInternal`)
+ * and may change or disappear in any release.
+ */
+export const __internalQuotaTestHooks = {
+  setQuotaStorePath: __testSetQuotaStorePath,
+  getQuotaStore: __testGetQuotaStore,
+  getQuotaStorePath: __testGetQuotaStorePath,
+  executeRouteAttempt,
+  forwardToProvider,
+  probeChannel,
+  routerHandler,
+};
+
 function __testCreateRouterState(): RouterState {
   return createRouterState();
 }
@@ -7164,13 +7188,6 @@ export {
   buildModelMap,
   __testResetInternalState,
   __testGetInternalState,
-  __testSetQuotaStorePath,
-  __testGetQuotaStore,
-  __testGetQuotaStorePath,
-  forwardToProvider,
-  probeChannel,
-  routerHandler,
-  executeRouteAttempt as __testExecuteRouteAttempt,
   __testCreateRouterState,
   __testRunWithRouterState,
   __testSetPiConfigDir,
