@@ -83,7 +83,7 @@ The request data plane is split from extension wiring:
 - `core/failure-classifier.ts`: structured failure taxonomy and cooldown selection for auth, transport, timeout, rate-limit and provider failures
 - `core/atomic-file.ts`: same-directory temporary write plus atomic rename for config replacement
 - `core/quota-config.ts`: strict validation and defaults for the optional top-level `quota` block
-- `core/quota-cooldown.ts`: provider quota scopes (account / model family / model), unified rate-limit header and failure-text evaluation, and the shared file store (`<agentDir>/pi-router/quota-cooldowns.json`) with lock-guarded operations, tombstones and single-flight expiry probe leases
+- `core/quota-cooldown.ts`: provider quota scopes (account / model family / model), unified rate-limit header and failure-text evaluation, and the shared file store (`<agentDir>/pi-router/quota-cooldowns.json`) with lock-guarded operations, tombstones and single-flight expiry probe leases. The store never throws: failed or contended writes are queued in memory and replayed (with a short backoff), and the router's quota call sites fail open
 - `reliability/circuit-breaker.ts`: closed/open/half-open state machine with single-flight recovery admission
 - `index.ts`: extension lifecycle, provider/model resolution, configuration, UI/commands and dependency binding for the core runtime
 

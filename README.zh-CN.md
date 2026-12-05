@@ -168,7 +168,7 @@ pi-router 会：
 /router list             # 列出已配置的路由模型
 /router explain          # 显示故障、延迟、健康、熔断状态、配额冷却
 /router quota            # 显示提供商配额冷却（作用域、窗口、来源、重置时间）
-/router quota clear <s>  # 提前解除某个配额作用域（或 all），同时清除相关别名冷却
+/router quota clear <s>  # 提前解除某个配额作用域（或 all），同时清除当前进程中相关的别名冷却
 /router decisions        # 显示最近的路由决策
 /router probes           # 显示后台健康探测结果
 /router pricing          # 显示各通道定价明细
@@ -303,10 +303,16 @@ heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-
 - **没有元数据？** 保持现有行为：对失败的别名应用配置的固定冷却。若错误文本带有
   claim（bridge）或 Codex 用量上限代码，则把固定冷却应用到账号/家族作用域。
 - **共享且持久**：冷却保存在 `<agentDir>/pi-router/quota-cooldowns.json`
-  （权限 0600，加锁写入），交互式 pi、pi-proxy-gateway 与重启后都能看到。
+  （文件 0600、目录 0700，加锁写入），交互式 pi、pi-proxy-gateway 与重启后都能看到。
+  Windows 上 POSIX 权限位不生效，文件继承用户配置目录的权限。
+- **绝不阻断路由**：配额文件写入失败时（磁盘已满，或 Windows 上其他进程/杀毒软件占用
+  导致 `EPERM`/`EBUSY`；Windows 下会短暂重试 rename），冷却先保存在当前进程内存中、稍后
+  再写入；无法记录的到期探测按 “probe in progress” 处理，直接使用备用路由。配额存储错误
+  永远不会让请求失败。
 - **到期恢复首选**：因配额被挤到备用路由的粘性、亲和、模型组与 auto 记录会记住作用域；
   作用域失效后，在下一个请求边界释放——新的用户轮次，或最后一条消息来自用户的请求
   （网关请求），不会在工具循环中途切换（超长自主工具循环有 30 分钟兜底释放）。
+- 普通 `Retry-After` 冷却属于短暂限流：到期后直接恢复使用该模型，不需要单次探测。
 - 配额失败不计入熔断器和健康状态。
 - 健康探测与摘要生成会跳过被配额阻断的账号。
 
@@ -345,12 +351,16 @@ heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-
 - 第一个撞上拒绝的进行中请求仍会失败转移（只有提供商响应后才知道）。函数调用轮次中，
   bridge 可能把响应后的拒绝留到下一次调用，每个账号最多多一次失败的续写。
 - Codex 默认使用 WebSocket 传输，不会调用 `onResponse`；Codex 的重置时间只能尽力从
-  错误文本获取（暂未使用 `x-codex-*` 头）。
+  错误文本获取（暂未使用 `x-codex-*` 头）。WebSocket 下 pi-ai 只给出服务器消息
+  （`Codex error: The usage limit has been reached`），不含错误码和重置时间；该文本会被
+  识别，并按配置的固定冷却阻断整个账号。其他 WebSocket 文案退回到别名冷却。
 - 每个作用域取 `max(until)`，不会提前缩短；重置时间过长（8 天上限、未知 claim）时用
   `/router quota clear <scope>` 解除。
 - 只发送工具续写的会话会保留被挤开的粘性记录，直到下一条用户消息（或 30 分钟兜底释放）。
 - 超过 `maxResetMs` 的重置（如按月的 overage 限额）会被截断：每 8 天多尝试一次。
 - 未知 claim 名按整个账号处理（只记录一次日志）。
+- `/router quota clear` 会在所有进程中解除共享的配额作用域，但它顺带清除的别名冷却只存在于
+  内存中，因此只清除当前进程的；其他进程的别名冷却最多再保留 `failover.cooldownMs`。
 
 ### 上下文迁移
 

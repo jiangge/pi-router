@@ -211,7 +211,7 @@ Shortcuts:
 /router list             # List configured router models
 /router explain          # Show failures, latency, health, circuits, quota cooldowns
 /router quota            # Show provider quota cooldowns (scope, window, source, reset time)
-/router quota clear <s>  # Lift one quota scope early (or `all`); also clears its alias cooldowns
+/router quota clear <s>  # Lift one quota scope early (or `all`); also clears its alias cooldowns in this process
 /router decisions        # Show recent routing decisions
 /router probes           # Show background health probe results
 /router pricing          # Show per-channel pricing breakdown
@@ -354,14 +354,24 @@ next request → one probe to Claude (others keep using Codex meanwhile)
   Codex usage-limit code, that fixed cooldown is applied at the account /
   family scope instead.
 - **Shared and persistent.** Cooldowns live in
-  `<agentDir>/pi-router/quota-cooldowns.json` (mode 0600, written under a lock
-  file), so interactive pi, pi-proxy-gateway and restarts all see them.
+  `<agentDir>/pi-router/quota-cooldowns.json` (mode 0600 in a 0700 directory,
+  written under a lock file), so interactive pi, pi-proxy-gateway and restarts
+  all see them. On Windows the POSIX modes are ignored and the file inherits
+  the profile directory's permissions.
+- **Never blocks routing.** If the quota file cannot be written (a full disk,
+  or Windows `EPERM`/`EBUSY` while another process or a virus scanner holds it
+  open; Windows renames are retried briefly), the cooldown is kept in memory
+  for this process and written later, and an expiry probe that cannot be
+  recorded simply counts as "probe in progress" so the fallback is used. A
+  quota store error never fails a request.
 - **Preference restored at the reset.** Sticky, affinity, group and auto pins
   that moved to the fallback because of a quota remember the scope. Once it is
   no longer active they are dropped at the next request boundary — a new user
   turn, or a request whose last message is the user's (gateway requests), never
   in the middle of a tool loop (with a 30-minute safety release for very long
   autonomous loops).
+- A plain `Retry-After` cooldown is a transient rate limit: once it passes the
+  model is used again directly, without the single-probe step.
 - Quota failures do not count toward the circuit breaker or route health.
 - Health probes and summary generation skip quota-blocked accounts.
 
@@ -406,7 +416,10 @@ progress").
   failed continuation per account.
 - Codex uses WebSocket transport by default, which never calls `onResponse`;
   Codex resets are therefore best-effort from the error text (`x-codex-*`
-  headers are not used yet).
+  headers are not used yet). On WebSocket, pi-ai reports the server message
+  (`Codex error: The usage limit has been reached`) without its code or reset
+  time; this is recognised and blocks the account for the configured fixed
+  cooldown. Any other WebSocket wording falls back to the alias cooldown.
 - Per-scope `max(until)` never shortens an entry early; a reset that turns out
   to be too long (8-day clamp, unexpected claim) is lifted with
   `/router quota clear <scope>`.
@@ -415,6 +428,10 @@ progress").
 - Resets beyond `maxResetMs` (e.g. monthly overage limits) are truncated: one
   extra attempt every 8 days.
 - Unknown claim names are treated as account-wide (logged once).
+- `/router quota clear` lifts the shared quota scope in every process, but the
+  per-alias cooldowns it also removes live in memory, so only the current
+  process's are cleared; other processes keep theirs for at most
+  `failover.cooldownMs`.
 
 ### Context Transfer
 

@@ -21,16 +21,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An alias cooldown set by a quota failure never outlives the quota scope's reset.
 - `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement.
 - Health probes and AI summary model selection skip quota-blocked accounts.
+- A plain `Retry-After` model cooldown needs no single-flight probe once it has passed.
+- Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`) never fail a request: the store keeps the operation in memory and retries it later, and routing fails open.
 
 ### Fixed
 
 - Numeric `Retry-After` values were never parsed as seconds: the regex matched a literal backslash and the value fell through to `Date.parse`, which reads `"3600"` as the year 3600 and produced a 24 h cooldown. Pure numbers are now seconds; HTTP-dates and `retry-after-ms` are supported.
 - Streaming failures now recover `Retry-After` from the provider response (stream error events carry no headers).
 
+### Internal
+
+- Test-only hooks for the quota suites are exposed as a single `__internalQuotaTestHooks` export marked `@internal`; it is stripped from the published type declarations (`stripInternal` is now on) and is not part of the public API. The existing `__test*` exports are unchanged.
+
 ### Known limitations
 
 - The first in-flight request that hits a rejection still fails over; in function-calling turns the bridge may hold a post-response rejection until the next call (at most one failed continuation per account).
-- Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text.
+- Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text. pi-ai's WebSocket error text (`Codex error: The usage limit has been reached`) carries no code or reset; it is recognised and applies the fixed cooldown at the account scope, and any other WebSocket wording falls back to the alias cooldown.
+- `/router quota clear` lifts shared quota scopes in every process, but only clears the current process's in-memory alias cooldowns.
+- On Windows the quota file's POSIX modes (0600/0700) have no effect.
 - `max(until)` per scope never shortens an entry early; use `/router quota clear`. Resets beyond `maxResetMs` are truncated.
 - A displaced pin in a session that only sends tool continuations is kept until the next user message (30-minute safety release).
 
