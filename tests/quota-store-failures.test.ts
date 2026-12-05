@@ -1,6 +1,6 @@
 /**
  * Quota store failure handling (issue #13 review: H1, M1, L6, L7, L8, L11;
- * re-review: R-M1 broken store vs contention).
+ * re-review: R-M1 broken store vs contention, R-L2 bounded queue).
  * A quota-store I/O problem must never throw out of the store, and the lock
  * loop must always honour its deadline.
  */
@@ -44,7 +44,7 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...mocked, default: mocked };
 });
 
-import { QuotaCooldownStore, __resetQuotaStoresForTest, findQuotaBlock, type QuotaRecordOp } from '../core/quota-cooldown.js';
+import { MAX_PENDING_OPS, QuotaCooldownStore, __resetQuotaStoresForTest, findQuotaBlock, type QuotaRecordOp } from '../core/quota-cooldown.js';
 import { resolveQuotaSettings } from '../core/quota-config.js';
 
 const H = 3_600_000;
@@ -265,6 +265,58 @@ describe('a persistently unwritable store never blocks an expired scope forever 
     fsFail.lockOpens = 0;
     expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
     expect(fsFail.lockOpens).toBe(0);
+  });
+});
+
+describe('replay queue is bounded and coalesced (R-L2)', () => {
+  it('identical records and releases collapse; a record per scope keeps the longest', () => {
+    const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5 });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    for (let i = 0; i < 1000; i++) a.record(rec('account:a', T0 + H));
+    for (let i = 0; i < 1000; i++) a.release(['account:a'], 'x');
+    expect(a.pendingOps).toBe(2);
+    a.record(rec('account:a', T0 + 2 * H));
+    a.record(rec('account:a', T0 + 30 * 60_000));
+    expect(a.pendingOps).toBe(2);
+    expect(a.scopeState('account:a')).toMatchObject({ state: 'active', until: T0 + 2 * H });
+    // An already-expired record is a no-op and is not queued.
+    a.record(rec('account:b', T0 - 1));
+    expect(a.pendingOps).toBe(2);
+    fs.unlinkSync(a.lockPath);
+    const b = newStore({ flushBackoffMs: 0 });
+    (a as any).flushBlockedUntil = 0;
+    a.refresh();
+    expect(a.pendingOps).toBe(0);
+    expect(b.scopeState('account:a')).toMatchObject({ state: 'active', until: T0 + 2 * H });
+  });
+
+  it('a record after a queued tombstone for its scope is kept separately (order matters)', () => {
+    const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5 });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    a.record(rec('s', T0 + H));
+    clock += 10;
+    a.tombstone(['s']);
+    clock += 10;
+    a.record(rec('s', T0 + H, { observedAt: clock }));
+    expect(a.pendingOps).toBe(3);
+    expect(a.scopeState('s').state).toBe('active');
+  });
+
+  it(`never holds more than ${MAX_PENDING_OPS} ops, dropping expired ones first`, () => {
+    const logs: string[] = [];
+    const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5, log: (m: string) => logs.push(m) });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    a.record(rec('short', T0 + 1_000));
+    for (let i = 0; i < MAX_PENDING_OPS + 50; i++) a.record(rec(`scope-${i}`, T0 + H));
+    expect(a.pendingOps).toBe(MAX_PENDING_OPS);
+    expect(logs.filter(m => m.includes('replay queue full'))).toHaveLength(1);
+    clock = T0 + 2_000;
+    a.record(rec('fresh', T0 + H)); // the expired 'short' record (if still queued) goes before live ones
+    expect(a.pendingOps).toBeLessThanOrEqual(MAX_PENDING_OPS);
+    expect((a as any).pending.at(-1).scope).toBe('fresh');
   });
 });
 

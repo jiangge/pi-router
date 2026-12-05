@@ -90,6 +90,9 @@ const FLUSH_BACKOFF_MS = 1_000;
 /** Windows rename-over-target can fail transiently while another process has the file open (H1). */
 const WIN32_TRANSIENT_WRITE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const WIN32_WRITE_ATTEMPTS = 3;
+/** Upper bound on ops queued while the store cannot be written (R-L2). */
+export const MAX_PENDING_OPS = 256;
+
 /**
  * `busy`: another holder has the lock (contention, EEXIST until the deadline).
  * `broken`: the store cannot be written at all (EACCES/EROFS/ENOSPC/… on the
@@ -291,6 +294,7 @@ export class QuotaCooldownStore {
   private flushBlockedUntil = 0;
   /** Whether the last lock/write failure was a broken store rather than contention (R-M1). */
   private storeBroken = false;
+  private droppedOpsLogged = false;
   private sweepStaleLocks = true;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
@@ -517,12 +521,63 @@ export class QuotaCooldownStore {
   }
 
   /**
-   * Adds an op to the replay queue. A probe commit for a lease still queued as
-   * a local acquire removes that acquire: the lease never reached the file.
+   * Adds an op to the replay queue, coalescing per scope and keeping the queue
+   * bounded (R-L2):
+   * - a record already expired is a no-op and is not queued; a record for a
+   *   scope whose last queued op is a record for it keeps only the longer one;
+   * - a release (or a probe commit) for a lease still queued as a local acquire
+   *   removes that acquire: the lease never reached the file, so the release
+   *   needs no replay; an identical queued release is not queued twice;
+   * - beyond MAX_PENDING_OPS, expired records and leases go first, then the
+   *   oldest ops.
    */
   private enqueue(op: StoreOp): void {
-    if (op.type === 'tombstone' && op.owner) this.dropLocalAcquire(op.owner);
+    const now = this.now();
+    // Releases commute with records (a record keeps any lease), so they do not split a merge.
+    const lastIndexTouching = (scope: string) => {
+      for (let i = this.pending.length - 1; i >= 0; i--) {
+        const queued = this.pending[i];
+        if (queued.type === 'release') continue;
+        if (queued.type === 'record' ? queued.scope === scope : queued.scopes === 'all' || queued.scopes.includes(scope)) return i;
+      }
+      return -1;
+    };
+    const dropLocalAcquire = (owner: string) => this.dropLocalAcquire(owner);
+    switch (op.type) {
+      case 'record': {
+        if (!(op.until > now)) return;
+        const index = lastIndexTouching(op.scope);
+        const queued = index >= 0 ? this.pending[index] : undefined;
+        if (queued?.type === 'record') {
+          // Records keep max(until) anyway; the shorter one adds nothing.
+          if (op.until >= queued.until) this.pending[index] = op;
+          return;
+        }
+        break;
+      }
+      case 'release': {
+        if (dropLocalAcquire(op.owner)) return;
+        const key = JSON.stringify([...op.scopes].sort());
+        if (this.pending.some(queued => queued.type === 'release' && queued.owner === op.owner
+          && JSON.stringify([...queued.scopes].sort()) === key)) return;
+        break;
+      }
+      case 'tombstone':
+        if (op.owner) dropLocalAcquire(op.owner);
+        break;
+      case 'acquire':
+        break;
+    }
     this.pending.push(op);
+    if (this.pending.length <= MAX_PENDING_OPS) return;
+    const before = this.pending.length;
+    this.pending = this.pending.filter(queued =>
+      !(queued.type === 'record' && !(queued.until > now)) && !(queued.type === 'acquire' && !(queued.leaseUntil > now)));
+    if (this.pending.length > MAX_PENDING_OPS) this.pending.splice(0, this.pending.length - MAX_PENDING_OPS);
+    if (!this.droppedOpsLogged) {
+      this.droppedOpsLogged = true;
+      this.log(`quota store replay queue full; dropped ${before - this.pending.length} queued op(s) (oldest and expired first)`);
+    }
   }
 
   /** Removes a queued process-local lease of `owner`; true when there was one. */
