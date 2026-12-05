@@ -570,10 +570,71 @@ describe('failure text and failure plans', () => {
     expect(on.records.map(r => [r.scope, r.until, r.source, r.capMs])).toEqual([['model:p#m', T0 + H, 'retry-after', DAY]]);
   });
 
-  it('does nothing when quota is disabled except recovering Retry-After', () => {
-    const stash = createQuotaStash(); stash.retryAfter = '30';
-    const plan = planQuotaFailure({ ...base, settings: settings({ enabled: false }), provider: 'claude-bridge', modelId: 'm', error: 'Claude quota exceeded — rate limit (seven_day): x', details: { kind: 'quota-exhausted', retryable: false }, stash });
-    expect(plan).toEqual({ records: [], retryAt: T0 + 30_000 });
+  it('does nothing when quota is disabled except recovering Retry-After for a rate-limit failure', () => {
+    const stash = createQuotaStash(); stash.status = 429; stash.retryAfter = '30';
+    const quotaPlan = planQuotaFailure({ ...base, settings: settings({ enabled: false }), provider: 'claude-bridge', modelId: 'm', error: 'Claude quota exceeded — rate limit (seven_day): x', details: { kind: 'quota-exhausted', retryable: false }, stash });
+    expect(quotaPlan).toEqual({ records: [] });
+    const ratePlan = planQuotaFailure({ ...base, settings: settings({ enabled: false }), provider: 'claude-bridge', modelId: 'm', error: '429 Too Many Requests', details: { kind: 'rate-limit', retryable: true }, stash });
+    expect(ratePlan).toEqual({ records: [], retryAt: T0 + 30_000 });
+  });
+});
+
+describe('stale 429 in the response stash (regression M1)', () => {
+  const pctx = (enabled = true) => ({ settings: settings({ enabled }), provider: 'openai-codex', modelId: 'gpt-5', now: T0 });
+  const network = { kind: 'network' as const, retryable: true };
+
+  for (const enabled of [true, false]) {
+    it(`a later successful response clears the stashed 429/Retry-After (quota ${enabled ? 'enabled' : 'disabled'})`, () => {
+      const store = newStore();
+      const stash = createQuotaStash();
+      observeQuotaResponse(stash, { status: 429, headers: { 'retry-after': '60', 'retry-after-ms': '60000' } }, { ...pctx(enabled), store });
+      expect(stash).toMatchObject({ status: 429, retryAfter: '60', retryAfterMs: '60000' });
+      observeQuotaResponse(stash, { status: 200, headers: {} }, { ...pctx(enabled), store });
+      expect(stash.status).toBe(200);
+      expect(stash.retryAfter).toBeUndefined();
+      expect(stash.retryAfterMs).toBeUndefined();
+      // /tmp/stash.mjs: 429(ra=60) -> 200 -> `Connection error.` records nothing and recovers no retryAt.
+      for (const respectRetryAfter of [true, false]) {
+        const plan = planQuotaFailure({ ...pctx(enabled), error: 'Connection error.', details: network, stash, configuredCooldownMs: 60_000, respectRetryAfter });
+        expect(plan).toEqual({ records: [] });
+      }
+      expect(store.entries()).toEqual([]);
+    });
+
+    it(`an unrelated failure after a still-stashed 429 gets no Retry-After cooldown (quota ${enabled ? 'enabled' : 'disabled'})`, () => {
+      // The SDK retried the 429 and the retry died before any response (no onResponse for it).
+      const stash = createQuotaStash();
+      observeQuotaResponse(stash, { status: 429, headers: { 'retry-after': '60' } }, pctx(enabled));
+      for (const [error, details] of [
+        ['Connection error.', network],
+        ['Request timed out.', { kind: 'timeout' as const, retryable: true }],
+        ['529 overloaded_error', { kind: 'unknown' as const, retryable: false }],
+      ] as const) {
+        const plan = planQuotaFailure({ ...pctx(enabled), error, details, stash, configuredCooldownMs: 60_000, respectRetryAfter: true });
+        expect(plan).toEqual({ records: [] });
+      }
+    });
+  }
+
+  it('a final 429 that is itself the failure still gets its Retry-After cooldown', () => {
+    const stash = createQuotaStash();
+    observeQuotaResponse(stash, { status: 200, headers: {} }, pctx());
+    observeQuotaResponse(stash, { status: 429, headers: { 'retry-after': '60' } }, pctx());
+    const plan = planQuotaFailure({ ...pctx(), error: '429 Too Many Requests', details: { kind: 'rate-limit', retryable: true }, stash, configuredCooldownMs: 60_000, respectRetryAfter: true });
+    expect(plan.retryAt).toBe(T0 + 60_000);
+    expect(plan.records.map(r => [r.scope, r.until, r.source])).toEqual([['model:openai-codex#gpt-5', T0 + 60_000, 'retry-after']]);
+    // A failure carrying status 429 counts even when its text is not rate-limit wording.
+    const byStatus = planQuotaFailure({ ...pctx(), error: 'upstream error', details: { kind: 'unknown', retryable: false, status: 429 }, stash, configuredCooldownMs: 60_000, respectRetryAfter: true });
+    expect(byStatus.retryAt).toBe(T0 + 60_000);
+  });
+
+  it('a unified "rejected" response stays sticky across a later success', () => {
+    const store = newStore();
+    const stash = createQuotaStash();
+    const ctx = { store, settings: settings(), provider: 'claude-bridge', modelId: 'claude-opus-5-5', now: T0 };
+    observeQuotaResponse(stash, { status: 429, headers: { 'retry-after': '60', ...unified({ status: 'rejected', reset: sec(T0 + DAY), 'representative-claim': 'seven_day' }) } }, ctx);
+    observeQuotaResponse(stash, { status: 200, headers: {} }, ctx);
+    expect(stash).toMatchObject({ rejected: true, status: 429, retryAfter: '60' });
   });
 });
 

@@ -1012,8 +1012,10 @@ export function observeQuotaResponse(
     for (const [key, value] of Object.entries(headers)) if (key.startsWith(UNIFIED_PREFIX)) unified[key] = value;
     const hasUnified = Object.keys(unified).length > 0;
     const rejected = unified[`${UNIFIED_PREFIX}status`] === 'rejected';
-    const severe = rejected || (typeof response?.status === 'number' && response.status >= 400);
-    if (rejected || !stash.rejected && (severe || stash.status === undefined || stash.status < 400)) {
+    // Latest response wins (M1): pi-ai calls onResponse once per HTTP attempt, so a 429 the SDK
+    // retried successfully must not linger and colour an unrelated later stream failure. Only a
+    // unified `rejected` is sticky, because its records are already in the store.
+    if (rejected || !stash.rejected) {
       stash.status = response?.status;
       stash.retryAfter = headers['retry-after'];
       stash.retryAfterMs = headers['retry-after-ms'];
@@ -1109,13 +1111,16 @@ export function planQuotaFailure(input: {
 }): QuotaFailurePlan {
   const now = input.now ?? Date.now();
   const stash = input.stash ?? createQuotaStash();
-  const retryAt = parseRetryAfter(stash.retryAfter, stash.retryAfterMs, now, RETRY_AFTER_MAX_MS);
+  const kind = input.details?.kind;
+  // M1: Retry-After from the stash applies only when the failure itself is a rate limit. A
+  // connection reset, timeout or overload after a stashed 429 keeps its normal cooldown.
+  const rateLimited = kind === 'rate-limit' || input.details?.status === 429;
+  const retryAt = rateLimited ? parseRetryAfter(stash.retryAfter, stash.retryAfterMs, now, RETRY_AFTER_MAX_MS) : undefined;
   const plan: QuotaFailurePlan = { records: [], ...(retryAt !== undefined ? { retryAt } : {}) };
   if (!input.settings.enabled) return plan;
   const { settings, provider, modelId } = input;
   const base = { provider, model: modelId, observedAt: now, capMs: settings.maxResetMs };
   const fixedUntil = now + Math.max(1, input.configuredCooldownMs);
-  const kind = input.details?.kind;
 
   if (kind === 'quota-exhausted') {
     if (stash.familyMismatch) plan.records.push({ ...stash.familyMismatch, observedAt: now });
@@ -1151,7 +1156,7 @@ export function planQuotaFailure(input: {
     return plan;
   }
 
-  if (input.respectRetryAfter && !stash.hadUnified && (kind === 'rate-limit' || input.details?.status === 429 || stash.status === 429)) {
+  if (input.respectRetryAfter && !stash.hadUnified && rateLimited) {
     const until = input.details?.retryAt ?? retryAt;
     if (until !== undefined && until > now) {
       plan.records.push({ ...base, scope: modelScope(provider, modelId), until, reason: 'rate limited (Retry-After)', source: 'retry-after', capMs: RETRY_AFTER_MAX_MS });

@@ -4825,6 +4825,7 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
           log: message => debugLog(`[pi-router] ${message}`),
         }));
         // Streaming failures carry no headers; recover Retry-After from the response stash.
+        // planQuotaFailure sets plan.retryAt only when this failure is itself a rate limit (M1).
         const effectiveDetails = plan.retryAt !== undefined && classification.retryAt === undefined
           ? { ...classification, retryAt: plan.retryAt } : details;
         let quotaScope: { scope: string; until: number } | undefined;
