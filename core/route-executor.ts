@@ -91,7 +91,13 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
     onSuccess,
   } = params;
   const routeKey = route.routeKey;
-  const quotaBlock = deps.getQuotaBlock?.(route);
+  // Quota deps fail open (H1): a quota problem must never disable routing.
+  let quotaBlock: RouteQuotaBlock | undefined;
+  try {
+    quotaBlock = deps.getQuotaBlock?.(route);
+  } catch (err) {
+    deps.debugLog?.(`Quota lookup for ${route.routeLabel} failed (${err instanceof Error ? err.message : String(err)}); admitting route`);
+  }
   if (quotaBlock) {
     const reason = quotaBlock.kind === "probe" ? "quota-probe" : "quota";
     deps.debugLog?.(`Route ${route.routeLabel} blocked by quota scope ${quotaBlock.scope} (${reason}), skipping`);
@@ -106,7 +112,14 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
     deps.debugLog?.(`Circuit breaker open for ${route.routeLabel}, skipping`);
     return { status: "skipped", reason: "circuit" };
   }
-  const acquired = deps.tryAcquireQuotaProbe?.(route);
+  let acquired: RouteQuotaAcquire | undefined;
+  try {
+    acquired = deps.tryAcquireQuotaProbe?.(route);
+  } catch (err) {
+    // Treated as a lost probe so the half-open slot taken by canAttempt is released below.
+    deps.debugLog?.(`Quota probe acquire for ${route.routeLabel} failed (${err instanceof Error ? err.message : String(err)})`);
+    acquired = { ok: false, reason: "quota-probe", scope: "" };
+  }
   if (acquired && !acquired.ok) {
     const lease = acquired as Extract<RouteQuotaAcquire, { ok: false }>;
     deps.releaseCircuit(stateModelId, routeKey);

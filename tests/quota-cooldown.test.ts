@@ -385,9 +385,48 @@ describe('probe leases', () => {
   });
 });
 
+describe('review fixes (L1, L2, L5)', () => {
+  it('L2: the horizon clamp is applied the same way by readers, acquire, record and GC', () => {
+    const file = path.join(dir, 'quota-cooldowns.json');
+    const entry = { scope: 's', until: T0 + 30 * DAY, recordedAt: T0 - 9 * DAY, reason: 'x', source: 'fixed' };
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { s: entry }, tombstones: {} }));
+    const a = newStore();
+    a.setHorizon(8 * DAY);
+    expect(a.scopeState('s')).toMatchObject({ state: 'expired', until: T0 - DAY });
+    expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+    // A real new rejection replaces the clamped entry instead of being swallowed by its raw until.
+    expect(a.record(rec('s', T0 + H))).toBe(true);
+    expect(a.scopeState('s')).toMatchObject({ state: 'active', until: T0 + H });
+    // GC uses the clamped until too.
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries: { s: entry }, tombstones: {} }));
+    const b = newStore();
+    b.setHorizon(4 * DAY);
+    clock = T0 + 4 * DAY;
+    b.record(rec('other', clock + H));
+    expect(newStore().entries().map(e => e.scope)).toEqual(['other']);
+  });
+
+  it('L5: an expired Retry-After entry needs no probe and is collected', () => {
+    const a = newStore();
+    a.record(rec('model:p#m', T0 + 30_000, { source: 'retry-after' }));
+    expect(a.scopeState('model:p#m').state).toBe('active');
+    clock = T0 + 31_000;
+    expect(a.scopeState('model:p#m').state).toBe('absent');
+    expect(findQuotaBlock(a, settings(), 'p', 'm', clock)).toBeUndefined();
+    expect(a.tryAcquire(['model:p#m'], 'one', 60_000)).toEqual({ ok: true, leased: [], acquiredAt: clock });
+    expect(a.tryAcquire(['model:p#m'], 'two', 60_000)).toEqual({ ok: true, leased: [], acquiredAt: clock });
+    a.record(rec('x', clock + H));
+    expect(newStore().entries().map(e => e.scope)).toEqual(['x']);
+    // Provider resets (non Retry-After) still require the single-flight probe.
+    a.record(rec('account:q', clock + 1_000));
+    clock += 2_000;
+    expect(a.scopeState('account:q').state).toBe('expired');
+  });
+});
+
 describe('lock handling (L4-7, L3-1)', () => {
   it('queues a record when the lock is busy and replays it later', () => {
-    const a = newStore(undefined, { lockTimeoutMs: 20 });
+    const a = newStore(undefined, { lockTimeoutMs: 20, flushBackoffMs: 0 });
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(a.lockPath, 'other');
     const started = Date.now();

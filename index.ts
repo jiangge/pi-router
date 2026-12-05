@@ -2931,7 +2931,9 @@ function formatQuotaCooldownLines(config: RouterConfig): string[] {
       ? `blocked, ${Math.ceil((state.until - now) / 1000)}s remaining`
       : state.state === "expired" && state.probing
         ? "reset passed, probe in progress"
-        : "reset passed, next request probes";
+        : state.state === "expired"
+          ? "reset passed, next request probes"
+          : "reset passed (no probe needed)";
     lines.push(`  ${entry.scope}: ${status}`);
     lines.push(`    reason: ${entry.reason}${entry.claim ? `; window: ${entry.claim}` : ""}; source: ${entry.source}`);
     lines.push(`    until: ${formatLocalTime(state.state === "absent" ? entry.until : state.until)}; recorded: ${formatLocalTime(entry.recordedAt)}`);
@@ -3992,15 +3994,23 @@ function getQuotaRuntime(config?: RouterConfig | null): QuotaRuntime | undefined
   return { store, settings };
 }
 
-function getRouteQuotaBlock(config: RouterConfig | null | undefined, model: Pick<PiModel, "provider" | "id">): QuotaBlock | undefined {
-  const runtime = getQuotaRuntime(config);
-  if (!runtime) return undefined;
+/**
+ * Runs a quota-store call and fails open (H1): quota problems must never
+ * disable routing, so any error yields `fallback` and is only logged.
+ */
+function quotaFailOpen<T>(label: string, fallback: T, fn: () => T): T {
   try {
-    return findQuotaBlock(runtime.store, runtime.settings, model.provider, model.id);
+    return fn();
   } catch (err) {
-    debugLog("[pi-router] Quota block lookup failed:", err);
-    return undefined;
+    debugLog(`[pi-router] Quota ${label} failed (failing open):`, err);
+    return fallback;
   }
+}
+
+function getRouteQuotaBlock(config: RouterConfig | null | undefined, model: Pick<PiModel, "provider" | "id">): QuotaBlock | undefined {
+  const runtime = quotaFailOpen("runtime lookup", undefined, () => getQuotaRuntime(config));
+  if (!runtime) return undefined;
+  return quotaFailOpen("block lookup", undefined, () => findQuotaBlock(runtime.store, runtime.settings, model.provider, model.id));
 }
 
 /** Safety release for pins in long autonomous tool loops (L4-3). */
@@ -4012,15 +4022,18 @@ const QUOTA_PIN_SAFETY_RELEASE_MS = 30 * 60 * 1000;
  * the scope has been inactive for 30 minutes.
  */
 function quotaPinReleaseCheck(config: RouterConfig | null | undefined): (scope: string, boundary: boolean) => boolean {
-  const runtime = getQuotaRuntime(config);
+  const runtime = quotaFailOpen("runtime lookup", undefined, () => getQuotaRuntime(config));
   const now = Date.now();
   return (scope: string, boundary: boolean) => {
     if (!runtime) return true;
-    const state = runtime.store.scopeState(scope, now);
-    if (state.state === "active") return false;
-    if (boundary) return true;
-    const inactiveSince = state.state === "expired" ? state.until : (state.clearedAt ?? 0);
-    return now - inactiveSince > QUOTA_PIN_SAFETY_RELEASE_MS;
+    // Failing open here means releasing the pin back to the preferred order.
+    return quotaFailOpen("pin release check", true, () => {
+      const state = runtime.store.scopeState(scope, now);
+      if (state.state === "active") return false;
+      if (boundary) return true;
+      const inactiveSince = state.state === "expired" ? state.until : (state.clearedAt ?? 0);
+      return now - inactiveSince > QUOTA_PIN_SAFETY_RELEASE_MS;
+    });
   };
 }
 
@@ -4636,10 +4649,13 @@ function resetRoutingPointer(
   // A full reset also clears provider quota cooldowns (persisted tombstones, every process sees them).
   let quotaCleared = 0;
   if (scope === "all") {
-    const runtime = getQuotaRuntime(config);
+    const runtime = quotaFailOpen("runtime lookup", undefined, () => getQuotaRuntime(config));
     if (runtime) {
-      quotaCleared = runtime.store.entries().length;
-      if (quotaCleared > 0) runtime.store.tombstone("all");
+      quotaCleared = quotaFailOpen("reset", 0, () => {
+        const count = runtime.store.entries().length;
+        if (count > 0) runtime.store.tombstone("all");
+        return count;
+      });
     }
   }
 
@@ -4710,8 +4726,8 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
 
   // Quota state for this attempt. The probe lease is owned here, so alias,
   // auto, group and model-fallback paths all resolve it the same way.
-  const quota = getQuotaRuntime(params.config);
-  const quotaSettings = getQuotaSettings(params.config);
+  const quota = quotaFailOpen("runtime lookup", undefined, () => getQuotaRuntime(params.config));
+  const quotaSettings = quotaFailOpen("settings lookup", resolveQuotaSettings({ enabled: false }).settings, () => getQuotaSettings(params.config));
   const upstream = params.route.model;
   let lastStream: AssistantMessageEventStream | undefined;
   let lease: QuotaProbeLease | undefined;
@@ -4747,24 +4763,38 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
         params.onSuccess?.(latency);
       },
     }, {
-      getQuotaBlock: quota ? () => {
+      // H1: both quota deps fail open. A failing lookup admits the route; a failing
+      // acquire reports a lost probe, so the core still releases the half-open slot.
+      getQuotaBlock: quota ? () => quotaFailOpen("block lookup", undefined, () => {
         const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
         return block ? { kind: block.kind, scope: block.scope, until: block.until } : undefined;
-      } : undefined,
+      }) : undefined,
       tryAcquireQuotaProbe: quota ? () => {
-        const owner = `${process.pid}:${crypto.randomUUID()}`;
-        const timeoutMs = getRouterTimeoutMs(effective.options, effective.config);
-        const leaseMs = Math.min(120000, Math.max(30000, timeoutMs > 0 ? timeoutMs : 120000));
-        const acquired = quota.store.tryAcquire(applicableScopes(upstream.provider, upstream.id, quota.settings), owner, leaseMs);
-        if (!acquired.ok) {
-          const lost = acquired as Extract<typeof acquired, { ok: false }>;
-          return { ok: false as const, reason: lost.reason, scope: lost.scope };
+        let scope = '';
+        try {
+          const owner = `${process.pid}:${crypto.randomUUID()}`;
+          const timeoutMs = getRouterTimeoutMs(effective.options, effective.config);
+          const leaseMs = Math.min(120000, Math.max(30000, timeoutMs > 0 ? timeoutMs : 120000));
+          const scopes = applicableScopes(upstream.provider, upstream.id, quota.settings);
+          scope = scopes[0] ?? '';
+          const acquired = quota.store.tryAcquire(scopes, owner, leaseMs);
+          if (!acquired.ok) {
+            const lost = acquired as Extract<typeof acquired, { ok: false }>;
+            return { ok: false as const, reason: lost.reason, scope: lost.scope };
+          }
+          if (acquired.leased.length) {
+            lease = { owner, scopes: acquired.leased, acquiredAt: acquired.acquiredAt };
+            debugLog(`[pi-router] Quota probe lease acquired for ${acquired.leased.join(', ')}`);
+          }
+          return { ok: true as const };
+        } catch (err) {
+          // H1: a route whose scope is expired-unresolved is skipped as a lost probe (the core
+          // then releases its half-open slot); any other route is admitted (fail open).
+          const expiredScope = quotaFailOpen("probe fallback lookup", undefined, () =>
+            applicableScopes(upstream.provider, upstream.id, quota.settings).find(candidate => quota.store.scopeState(candidate).state === 'expired'));
+          debugLog(`[pi-router] Quota probe acquire failed (${expiredScope ? `skipping route as a lost probe for ${expiredScope}` : 'admitting route'}):`, err);
+          return expiredScope ? { ok: false as const, reason: 'quota-probe' as const, scope: expiredScope || scope } : { ok: true as const };
         }
-        if (acquired.leased.length) {
-          lease = { owner, scopes: acquired.leased, acquiredAt: acquired.acquiredAt };
-          debugLog(`[pi-router] Quota probe lease acquired for ${acquired.leased.join(', ')}`);
-        }
-        return { ok: true as const };
       } : undefined,
       getCooldownEnd: (stateModelId, routeKey) => getRouterState().cooldowns.get(getRouteStateKey(stateModelId, routeKey)),
       canAttempt: canAttemptChannel,
@@ -4774,7 +4804,7 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
       recordFailure: (stateModelId, routeKey, error, config, modelConfig, details) => {
         const classification = details ?? classifyFailure(error);
         const configuredCooldownMs = modelConfig.failover?.cooldownMs || config.failover?.cooldownMs || 60000;
-        const plan = planQuotaFailure({
+        const plan = quotaFailOpen("failure planning", { records: [] } as ReturnType<typeof planQuotaFailure>, () => planQuotaFailure({
           settings: quotaSettings,
           provider: upstream.provider,
           modelId: upstream.id,
@@ -4785,7 +4815,7 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
           leasedScopes: lease?.scopes,
           respectRetryAfter: config.failoverBudget?.respectRetryAfter,
           log: message => debugLog(`[pi-router] ${message}`),
-        });
+        }));
         // Streaming failures carry no headers; recover Retry-After from the response stash.
         const effectiveDetails = plan.retryAt !== undefined && classification.retryAt === undefined
           ? { ...classification, retryAt: plan.retryAt } : details;
@@ -4795,7 +4825,7 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
             try { quota.store.record(record); } catch (err) { debugLog('[pi-router] Quota record failed:', err); }
           }
           if (classification.kind === 'quota-exhausted') {
-            const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
+            const block = quotaFailOpen("block lookup", undefined, () => findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id));
             if (block?.kind === 'active') quotaScope = { scope: block.scope, until: block.until };
           }
         }
@@ -4811,7 +4841,7 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
   }
   if (result.status === 'failed' && !result.aborted && quota) {
     // Providers await onResponse before surfacing the error, so the scope is recorded by now.
-    const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
+    const block = quotaFailOpen("block lookup", undefined, () => findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id));
     if (block?.kind === 'active') result = { ...result, quotaScope: block.scope };
   }
   if (budget?.remaining() === 0 && result.status === 'failed') {

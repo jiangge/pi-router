@@ -84,6 +84,11 @@ export type QuotaScopeState =
 export const QUOTA_RESET_GRACE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 150;
 const STALE_LOCK_MS = 5_000;
+/** After a lock timeout or a failed write, queued ops wait this long before the next flush (L7). */
+const FLUSH_BACKOFF_MS = 1_000;
+/** Windows rename-over-target can fail transiently while another process has the file open (H1). */
+const WIN32_TRANSIENT_WRITE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const WIN32_WRITE_ATTEMPTS = 3;
 
 const emptyData = (): QuotaFileData => ({ version: 1, entries: {}, tombstones: {} });
 
@@ -91,13 +96,45 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+let uncacheableSignatures = 0;
+
+/**
+ * Cache key for the quota file. `throwIfNoEntry: false` keeps the common
+ * "no quota file" case free of exceptions on the hot path (L6). Filesystems
+ * without inode numbers (FAT/exFAT report ino 0) and coarse mtimes could miss a
+ * same-size rewrite, so there the file is simply re-read on every refresh.
+ */
 function statSignature(filePath: string): string {
   try {
-    const st = fs.statSync(filePath);
-    return `${st.mtimeMs}:${st.ino}:${st.size}`;
+    const st = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (!st) return '';
+    if (!st.ino) return `uncacheable:${++uncacheableSignatures}`;
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.ino}:${st.size}`;
   } catch {
     return '';
   }
+}
+
+/** Monotonic milliseconds: lock deadlines and backoff ignore wall-clock jumps and faked `Date` (L11). */
+function monotonicNow(): number {
+  return performance.now();
+}
+
+/**
+ * `until` as admission sees it: clamped to `recordedAt + horizon`, so a lowered
+ * `maxResetMs` or a hand-edited / foreign file cannot block forever. Used by
+ * every reader and by the op/GC logic so they always agree (L2).
+ */
+export function effectiveUntil(entry: Pick<QuotaEntry, 'until' | 'recordedAt'>, horizonMs: number): number {
+  return Math.min(entry.until, entry.recordedAt + horizonMs);
+}
+
+/**
+ * A plain Retry-After rate limit is transient: once it has passed the scope is
+ * simply open again, with no single-flight probe (L5).
+ */
+function needsProbeAfterExpiry(entry: QuotaEntry): boolean {
+  return entry.source !== 'retry-after';
 }
 
 function parseData(raw: string): QuotaFileData {
@@ -122,7 +159,7 @@ function clearLease(entry: QuotaEntry): void {
 }
 
 /** Applies one operation to `data`; returns whether it changed and, for acquire, its result. */
-function applyOp(data: QuotaFileData, op: StoreOp, now: number): { changed: boolean; acquire?: QuotaAcquireResult } {
+function applyOp(data: QuotaFileData, op: StoreOp, now: number, horizonMs: number): { changed: boolean; acquire?: QuotaAcquireResult } {
   switch (op.type) {
     case 'record': {
       if (!(op.until > now)) return { changed: false };
@@ -130,7 +167,7 @@ function applyOp(data: QuotaFileData, op: StoreOp, now: number): { changed: bool
       const tomb = data.tombstones[op.scope];
       if (tomb && tomb.clearedAt > op.observedAt) return { changed: false };
       const existing = data.entries[op.scope];
-      if (existing && existing.until >= until) return { changed: false };
+      if (existing && effectiveUntil(existing, horizonMs) >= until) return { changed: false };
       const next: QuotaEntry = {
         scope: op.scope, until, recordedAt: now, reason: op.reason, source: op.source,
         ...(op.claim ? { claim: op.claim } : {}),
@@ -170,7 +207,8 @@ function applyOp(data: QuotaFileData, op: StoreOp, now: number): { changed: bool
       for (const scope of op.scopes) {
         const entry = data.entries[scope];
         if (!entry) continue;
-        if (entry.until > now) return { changed: false, acquire: { ok: false, reason: 'quota', scope } };
+        if (effectiveUntil(entry, horizonMs) > now) return { changed: false, acquire: { ok: false, reason: 'quota', scope } };
+        if (!needsProbeAfterExpiry(entry)) continue;
         if (entry.probeOwner && entry.probeOwner !== op.owner && (entry.probeUntil ?? 0) > now) {
           return { changed: false, acquire: { ok: false, reason: 'quota-probe', scope } };
         }
@@ -198,7 +236,9 @@ function applyOp(data: QuotaFileData, op: StoreOp, now: number): { changed: bool
 function gc(data: QuotaFileData, now: number, horizonMs: number): boolean {
   let changed = false;
   for (const [scope, entry] of Object.entries(data.entries)) {
-    if (now > entry.until + horizonMs) { delete data.entries[scope]; changed = true; }
+    const until = effectiveUntil(entry, horizonMs);
+    // Expired Retry-After entries need no probe, so nothing is gained by keeping them (L5).
+    if (now > until + horizonMs || (!needsProbeAfterExpiry(entry) && now > until)) { delete data.entries[scope]; changed = true; }
   }
   for (const [scope, tomb] of Object.entries(data.tombstones)) {
     if (now > tomb.clearedAt + horizonMs) { delete data.tombstones[scope]; changed = true; }
@@ -209,6 +249,8 @@ function gc(data: QuotaFileData, now: number, horizonMs: number): boolean {
 export type QuotaStoreOptions = {
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  /** Pause before the next flush after a lock timeout or a failed write (default 1 s). */
+  flushBackoffMs?: number;
   now?: () => number;
   log?: (message: string) => void;
 };
@@ -217,6 +259,11 @@ export type QuotaStoreOptions = {
  * File-backed quota cooldown store. Use `getQuotaStore(path)` for the
  * process-level singleton; separate instances on one file behave like
  * separate processes (used by tests).
+ *
+ * Never throws (H1): a quota problem must never disable routing. A failed or
+ * contended write queues the op (record / tombstone / release) for replay and
+ * keeps it applied in memory; a failed acquire reports a lost probe; failed
+ * reads behave as an empty store.
  */
 export class QuotaCooldownStore {
   readonly filePath: string;
@@ -225,8 +272,11 @@ export class QuotaCooldownStore {
   private signature: string | null = null;
   private pending: StoreOp[] = [];
   private horizonMs = DEFAULT_QUOTA_MAX_RESET_MS;
+  private flushBlockedUntil = 0;
+  private sweepStaleLocks = true;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private readonly flushBackoffMs: number;
   private readonly now: () => number;
   private readonly log: (message: string) => void;
 
@@ -235,8 +285,10 @@ export class QuotaCooldownStore {
     this.lockPath = `${filePath}.lock`;
     this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
     this.staleLockMs = options.staleLockMs ?? STALE_LOCK_MS;
+    this.flushBackoffMs = options.flushBackoffMs ?? FLUSH_BACKOFF_MS;
     this.now = options.now ?? Date.now;
-    this.log = options.log ?? (() => {});
+    const log = options.log ?? (() => {});
+    this.log = message => { try { log(message); } catch { /* logging must not throw either */ } };
   }
 
   /** Retention horizon for expired entries and tombstones (the configured maxResetMs). */
@@ -248,14 +300,20 @@ export class QuotaCooldownStore {
     return this.pending.length;
   }
 
-  /** One statSync; reloads when (mtimeMs, ino, size) changed, then replays queued ops. */
+  /** One statSync; reloads when the file signature changed, then replays queued ops. Never throws. */
   refresh(): void {
-    const signature = statSignature(this.filePath);
-    if (signature !== this.signature) {
-      this.data = this.readFile();
-      this.signature = signature;
+    try {
+      const signature = statSignature(this.filePath);
+      if (signature !== this.signature) {
+        this.data = this.readFile();
+        this.signature = signature;
+        // Ops still waiting for the lock stay visible to local admission after a reload.
+        for (const op of this.pending) this.applyInMemory(op);
+      }
+      if (this.pending.length && monotonicNow() >= this.flushBlockedUntil) this.flushPending();
+    } catch (error) {
+      this.log(`quota store refresh failed: ${describeError(error)}`);
     }
-    if (this.pending.length) this.flushPending();
   }
 
   entries(): QuotaEntry[] {
@@ -268,14 +326,23 @@ export class QuotaCooldownStore {
     return Object.values(this.data.tombstones).map(t => ({ ...t }));
   }
 
-  /** `until` is clamped to recordedAt + horizon so a hand-edited or foreign file cannot block forever. */
+  /**
+   * `until` is clamped to recordedAt + horizon (see `effectiveUntil`). An
+   * expired Retry-After entry reads as absent: no probe is needed (L5).
+   */
   scopeState(scope: string, now = this.now(), refresh = true): QuotaScopeState {
-    if (refresh) this.refresh();
-    const entry = this.data.entries[scope];
-    if (!entry) return { state: 'absent', clearedAt: this.data.tombstones[scope]?.clearedAt };
-    const until = Math.min(entry.until, entry.recordedAt + this.horizonMs);
-    if (until > now) return { state: 'active', entry: { ...entry }, until };
-    return { state: 'expired', entry: { ...entry }, until, probing: !!entry.probeOwner && (entry.probeUntil ?? 0) > now };
+    try {
+      if (refresh) this.refresh();
+      const entry = this.data.entries[scope];
+      if (!entry) return { state: 'absent', clearedAt: this.data.tombstones[scope]?.clearedAt };
+      const until = effectiveUntil(entry, this.horizonMs);
+      if (until > now) return { state: 'active', entry: { ...entry }, until };
+      if (!needsProbeAfterExpiry(entry)) return { state: 'absent', clearedAt: until };
+      return { state: 'expired', entry: { ...entry }, until, probing: !!entry.probeOwner && (entry.probeUntil ?? 0) > now };
+    } catch (error) {
+      this.log(`quota scope lookup failed: ${describeError(error)}`);
+      return { state: 'absent' };
+    }
   }
 
   record(op: QuotaRecordOp): boolean {
@@ -287,30 +354,47 @@ export class QuotaCooldownStore {
     return this.mutate({ type: 'tombstone', scopes, clearedAt, owner }).changed;
   }
 
+  /**
+   * Never throws. A failure before any lease is known to be needed admits the
+   * route without a lease (fail open); a failure while taking or confirming a
+   * lease is reported as a lost probe, so the caller falls through.
+   */
   tryAcquire(scopes: string[], owner: string, leaseMs: number): QuotaAcquireResult {
-    this.refresh();
-    const now = this.now();
-    // Cheap pre-check without the lock: nothing expired-unresolved means no lease is needed.
-    let needsLease = false;
-    for (const scope of scopes) {
-      const state = this.scopeState(scope, now, false);
-      if (state.state === 'active') return { ok: false, reason: 'quota', scope };
-      if (state.state === 'expired') {
-        if (state.probing && state.entry.probeOwner !== owner) return { ok: false, reason: 'quota-probe', scope };
-        needsLease = true;
+    let leasing = false;
+    try {
+      this.refresh();
+      const now = this.now();
+      // Cheap pre-check without the lock: nothing expired-unresolved means no lease is needed.
+      let needsLease = false;
+      for (const scope of scopes) {
+        const state = this.scopeState(scope, now, false);
+        if (state.state === 'active') return { ok: false, reason: 'quota', scope };
+        if (state.state === 'expired') {
+          if (state.probing && state.entry.probeOwner !== owner) return { ok: false, reason: 'quota-probe', scope };
+          needsLease = true;
+        }
       }
+      if (!needsLease) return { ok: true, leased: [], acquiredAt: now };
+      leasing = true;
+      const result = this.mutate({ type: 'acquire', scopes, owner, leaseUntil: now + leaseMs });
+      if (result.lockFailed || !result.acquire) return { ok: false, reason: 'quota-probe', scope: scopes[0] };
+      const acquire = result.acquire;
+      if (!acquire.ok || !acquire.leased.length) return acquire;
+      // L3-1: a broken stale lock can let two writers race; confirm the lease survived.
+      this.signature = null;
+      this.refresh();
+      const lost = acquire.leased.find(scope => this.data.entries[scope]?.probeOwner !== owner);
+      if (lost) return { ok: false, reason: 'quota-probe', scope: lost };
+      return acquire;
+    } catch (error) {
+      this.log(`quota probe acquire failed: ${describeError(error)}`);
+      if (!leasing) return { ok: true, leased: [], acquiredAt: this.safeNow() };
+      return { ok: false, reason: 'quota-probe', scope: scopes[0] ?? '' };
     }
-    if (!needsLease) return { ok: true, leased: [], acquiredAt: now };
-    const result = this.mutate({ type: 'acquire', scopes, owner, leaseUntil: now + leaseMs });
-    if (result.lockFailed) return { ok: false, reason: 'quota-probe', scope: scopes[0] };
-    const acquire = result.acquire!;
-    if (!acquire.ok || !acquire.leased.length) return acquire;
-    // L3-1: a broken stale lock can let two writers race; confirm the lease survived.
-    this.signature = null;
-    this.refresh();
-    const lost = acquire.leased.find(scope => this.data.entries[scope]?.probeOwner !== owner);
-    if (lost) return { ok: false, reason: 'quota-probe', scope: lost };
-    return acquire;
+  }
+
+  private safeNow(): number {
+    try { return this.now(); } catch { return Date.now(); }
   }
 
   release(scopes: string[], owner: string): boolean {
@@ -322,70 +406,146 @@ export class QuotaCooldownStore {
     try {
       return parseData(fs.readFileSync(this.filePath, 'utf8'));
     } catch (error: any) {
-      if (error?.code !== 'ENOENT') this.log(`quota store unreadable (${String(error?.message ?? error)}); treating as empty`);
+      if (error?.code !== 'ENOENT') this.log(`quota store unreadable (${describeError(error)}); treating as empty`);
       return emptyData();
     }
   }
 
+  /**
+   * Applies one op under the lock. Never throws. When the lock is busy or the
+   * write fails, record/tombstone/release are queued (and applied in memory),
+   * and acquire reports `lockFailed`.
+   */
   private mutate(op: StoreOp): { changed: boolean; acquire?: QuotaAcquireResult; lockFailed?: boolean } {
-    if (this.pending.length) this.flushPending();
-    if (!this.lock()) {
-      if (op.type !== 'acquire') {
-        this.pending.push(op);
-        this.applyInMemory(op);
-        this.log(`quota store lock busy; queued ${op.type} for replay`);
-      }
-      return { changed: op.type !== 'acquire', lockFailed: true };
-    }
     try {
-      const fresh = this.readFile();
-      const now = this.now();
-      const result = applyOp(fresh, op, now);
-      const collected = gc(fresh, now, this.horizonMs);
-      if (result.changed || collected) this.writeFile(fresh);
-      this.data = fresh;
-      this.signature = statSignature(this.filePath);
-      return result;
-    } finally {
-      this.unlock();
+      if (this.pending.length && monotonicNow() >= this.flushBlockedUntil) this.flushPending();
+      const backingOff = monotonicNow() < this.flushBlockedUntil;
+      if (backingOff || !this.lock()) {
+        if (!backingOff) this.backOff();
+        return this.deferOp(op, backingOff ? 'quota store backing off after a lock/write failure' : 'quota store lock busy');
+      }
+      try {
+        const fresh = this.readFile();
+        const now = this.now();
+        const result = applyOp(fresh, op, now, this.horizonMs);
+        const collected = gc(fresh, now, this.horizonMs);
+        if (result.changed || collected) {
+          try {
+            this.writeFile(fresh);
+          } catch (error) {
+            this.backOff();
+            this.log(`quota store write failed (${describeError(error)})`);
+            if (op.type === 'acquire') return { changed: false, lockFailed: true };
+            // Keep the freshly read state (with this op applied) for local admission.
+            this.data = fresh;
+            this.signature = statSignature(this.filePath);
+            return this.deferOp(op, 'quota store write failed', false);
+          }
+        }
+        this.data = fresh;
+        this.signature = statSignature(this.filePath);
+        return result;
+      } finally {
+        this.unlock();
+      }
+    } catch (error) {
+      this.log(`quota store ${op.type} failed: ${describeError(error)}`);
+      if (op.type === 'acquire') return { changed: false, lockFailed: true };
+      return this.deferOp(op, `quota store ${op.type} failed`);
     }
+  }
+
+  /** Queues a non-acquire op for replay; acquire is never queued (a lost probe instead). */
+  private deferOp(op: StoreOp, why: string, applyLocally = true): { changed: boolean; lockFailed: true } {
+    if (op.type === 'acquire') return { changed: false, lockFailed: true };
+    this.pending.push(op);
+    if (applyLocally) this.applyInMemory(op);
+    this.log(`${why}; queued ${op.type} for replay`);
+    return { changed: true, lockFailed: true };
+  }
+
+  private backOff(): void {
+    this.flushBlockedUntil = monotonicNow() + this.flushBackoffMs;
   }
 
   /** Keeps local admission correct while an op waits for the lock. */
   private applyInMemory(op: StoreOp): void {
-    try { applyOp(this.data, op, this.now()); } catch { /* best effort */ }
+    try { applyOp(this.data, op, this.now(), this.horizonMs); } catch { /* best effort */ }
   }
 
+  /** Replays queued ops. Ops stay queued until a write succeeds. Never throws. */
   private flushPending(): void {
-    if (!this.lock()) return;
     try {
-      const fresh = this.readFile();
-      const now = this.now();
-      let changed = false;
-      for (const op of this.pending) changed = applyOp(fresh, op, now).changed || changed;
-      changed = gc(fresh, now, this.horizonMs) || changed;
-      this.pending = [];
-      if (changed) this.writeFile(fresh);
-      this.data = fresh;
-      this.signature = statSignature(this.filePath);
-    } finally {
-      this.unlock();
+      if (!this.lock()) {
+        this.backOff();
+        return;
+      }
+      try {
+        const fresh = this.readFile();
+        const now = this.now();
+        let changed = false;
+        for (const op of this.pending) changed = applyOp(fresh, op, now, this.horizonMs).changed || changed;
+        changed = gc(fresh, now, this.horizonMs) || changed;
+        if (changed) {
+          try {
+            this.writeFile(fresh);
+          } catch (error) {
+            this.backOff();
+            this.log(`quota store write failed while replaying ${this.pending.length} queued op(s) (${describeError(error)}); kept queued`);
+            this.data = fresh;
+            this.signature = statSignature(this.filePath);
+            return;
+          }
+        }
+        this.pending = [];
+        this.data = fresh;
+        this.signature = statSignature(this.filePath);
+      } finally {
+        this.unlock();
+      }
+    } catch (error) {
+      this.backOff();
+      this.log(`quota store flush failed: ${describeError(error)}`);
     }
   }
 
+  /**
+   * POSIX modes (0700 dir / 0600 file) are ignored on Windows, where the file
+   * inherits the profile directory's ACL. On win32 a rename over the target can
+   * fail transiently (EPERM/EBUSY/EACCES) while another process or an AV/indexer
+   * holds it open, so it is retried a few times (H1); any remaining error is
+   * handled by the caller (queue + backoff).
+   */
   private writeFile(data: QuotaFileData): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(this.filePath, JSON.stringify(data, null, 2), 'utf8', 0o600);
+    const body = JSON.stringify(data, null, 2);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        atomicWriteFileSync(this.filePath, body, 'utf8', 0o600);
+        return;
+      } catch (error: any) {
+        const transient = process.platform === 'win32' && WIN32_TRANSIENT_WRITE_CODES.has(error?.code);
+        if (!transient || attempt >= WIN32_WRITE_ATTEMPTS) throw error;
+        sleepSync(10);
+      }
+    }
   }
 
-  /** Bounded O_EXCL lock: never spins for the stale window (L4-7). */
+  /**
+   * Bounded O_EXCL lock (L4-7, M1). The deadline is checked on every loop
+   * iteration, so no combination of failing open/stat/rename can spin past
+   * `lockTimeoutMs`. A stale lock (older than `staleLockMs`, measured on the
+   * lock itself via lstat so a dangling symlink also ages out) is renamed away
+   * before re-creating; a failing lstat/rename counts as "lock busy".
+   */
   private lock(): boolean {
-    const deadline = Date.now() + this.lockTimeoutMs;
+    const deadline = monotonicNow() + this.lockTimeoutMs;
     let mkdirDone = false;
     while (true) {
       try {
         const fd = fs.openSync(this.lockPath, 'wx', 0o600);
         try { fs.writeSync(fd, `${process.pid}`); } finally { fs.closeSync(fd); }
+        if (this.sweepStaleLocks) this.removeStaleLockLeftovers();
         return true;
       } catch (error: any) {
         if (error?.code === 'ENOENT' && !mkdirDone) {
@@ -394,30 +554,48 @@ export class QuotaCooldownStore {
           continue;
         }
         if (error?.code !== 'EEXIST') {
-          this.log(`quota store lock failed: ${String(error?.message ?? error)}`);
+          this.log(`quota store lock failed: ${describeError(error)}`);
           return false;
         }
       }
+      if (monotonicNow() >= deadline) return false;
+      let brokeStale = false;
       try {
-        const age = Date.now() - fs.statSync(this.lockPath).mtimeMs;
+        const age = Date.now() - fs.lstatSync(this.lockPath).mtimeMs;
         if (age > this.staleLockMs) {
           // L3-1: rename before re-creating, so two breakers cannot both unlink a fresh lock.
           const stale = `${this.lockPath}.stale.${randomUUID()}`;
           fs.renameSync(this.lockPath, stale);
-          try { fs.unlinkSync(stale); } catch { /* ignore */ }
-          continue;
+          brokeStale = true;
+          try { fs.unlinkSync(stale); } catch { this.sweepStaleLocks = true; /* removed by a later sweep (L8) */ }
         }
       } catch {
-        continue;
+        // lstat/rename failed (lock vanished, EPERM, delete pending): treat as busy.
       }
-      if (Date.now() >= deadline) return false;
-      sleepSync(5);
+      if (!brokeStale) sleepSync(5);
     }
+  }
+
+  /** Removes `<file>.lock.stale.*` leftovers whose unlink failed earlier (L8). Best effort. */
+  private removeStaleLockLeftovers(): void {
+    this.sweepStaleLocks = false;
+    try {
+      const dir = path.dirname(this.lockPath);
+      const prefix = `${path.basename(this.lockPath)}.stale.`;
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.startsWith(prefix)) continue;
+        try { fs.unlinkSync(path.join(dir, name)); } catch { this.sweepStaleLocks = true; }
+      }
+    } catch { /* ignore */ }
   }
 
   private unlock(): void {
     try { fs.unlinkSync(this.lockPath); } catch { /* ignore */ }
   }
+}
+
+function describeError(error: unknown): string {
+  return String((error as any)?.message ?? error);
 }
 
 const stores = new Map<string, QuotaCooldownStore>();
@@ -433,6 +611,7 @@ export function getQuotaStore(filePath: string, options?: QuotaStoreOptions): Qu
   return store;
 }
 
+/** @internal Test-only: drops the process-level store singletons. Not part of the public API. */
 export function __resetQuotaStoresForTest(deleteFiles = false): void {
   if (deleteFiles) {
     for (const store of stores.values()) {

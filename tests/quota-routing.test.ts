@@ -29,6 +29,20 @@ import {
 } from '../index.js';
 import { QuotaCooldownStore, __resetQuotaStoresForTest } from '../core/quota-cooldown.js';
 
+/** H1: makes renameSync onto the quota file fail (Windows EPERM/EBUSY, a full disk). Off by default. */
+const fsFail = vi.hoisted(() => ({ code: null as string | null }));
+vi.mock('node:fs', async (importOriginal) => {
+  const real: any = await importOriginal();
+  const renameSync = (from: any, to: any) => {
+    if (fsFail.code && String(to).endsWith(`quota-cooldowns.json`)) {
+      throw Object.assign(new Error(`${fsFail.code}: simulated rename failure`), { code: fsFail.code });
+    }
+    return real.renameSync(from, to);
+  };
+  const mocked = { ...real, renameSync };
+  return { ...mocked, default: mocked };
+});
+
 const MIN = 60_000;
 const H = 60 * MIN;
 const DAY = 24 * H;
@@ -128,6 +142,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  fsFail.code = null;
   vi.useRealTimers();
   __testResetInternalState();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -575,6 +590,78 @@ describe('expiry probe (single flight)', () => {
     } as any));
     expect(result).toMatchObject({ status: 'failed' });
     expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
+  });
+});
+
+describe('quota store failures never fail routing (H1)', () => {
+  const ROUTE = 'expert@claude-bridge#claude-opus-5-5';
+  const expired = () => {
+    store().record({ scope: ACCOUNT, until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: 8 * DAY });
+    vi.setSystemTime(T0 + 2 * H);
+  };
+
+  for (const code of ['EPERM', 'ENOSPC']) {
+    it(`${code} on rename during probe acquire falls through to the fallback and releases the half-open slot`, async () => {
+      const config = baseConfig({ sticky: false });
+      __testRunWithRouterState(state, expired);
+      state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 } as any);
+      fsFail.code = code;
+      const events = await request(config, 'expert');
+      expect(lastText(events)).toBe('ok');
+      expect(calls).toEqual(['openai-codex/gpt-5']);
+      expect(state.circuitBreaker.circuits.get(ROUTE)).toMatchObject({ state: 'open', halfOpenInFlight: false });
+      expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
+      // Recovery once writes work again (after the store's short backoff) is covered in quota-store-failures.test.ts.
+    });
+  }
+
+  it('a failing flush of a queued op during admission does not abort the request (P1b)', async () => {
+    const config = baseConfig({ sticky: false });
+    const s = store();
+    fs.mkdirSync(path.dirname(s.filePath), { recursive: true });
+    fs.writeFileSync(s.lockPath, 'busy');
+    s.record({ scope: 'account:other', until: T0 + H, reason: 'x', source: 'fixed', observedAt: T0, capMs: DAY });
+    expect(s.pendingOps).toBe(1);
+    fs.unlinkSync(s.lockPath);
+    fsFail.code = 'EPERM';
+    const events = await request(config, 'expert');
+    expect(lastText(events)).toBe('ok');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+  });
+
+  it('a rejection recorded while writes fail still blocks the account in this process', async () => {
+    behavior = claudeRejects();
+    const config = baseConfig({ sticky: false });
+    fsFail.code = 'EPERM';
+    const first = await request(config, 'expert');
+    expect(lastText(first)).toBe('ok');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5', 'openai-codex/gpt-5']);
+    calls = [];
+    await request(config, 'heavy');
+    expect(calls).toEqual(['openai-codex/gpt-5']);
+  });
+
+  it('store methods that throw are contained at the router boundary (fail open)', async () => {
+    const config = baseConfig({ sticky: false });
+    const s = store() as any;
+    const boom = () => { throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' }); };
+    s.refresh = boom;
+    s.scopeState = boom;
+    const admitted = await request(config, 'expert');
+    expect(lastText(admitted)).toBe('ok');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+
+    // A throwing acquire is a lost probe: the route is skipped and the half-open slot released.
+    calls = [];
+    delete s.refresh;
+    delete s.scopeState;
+    __testRunWithRouterState(state, expired);
+    s.tryAcquire = boom;
+    state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 } as any);
+    const skipped = await request(config, 'expert');
+    expect(lastText(skipped)).toBe('ok');
+    expect(calls).toEqual(['openai-codex/gpt-5']);
+    expect(state.circuitBreaker.circuits.get(ROUTE)).toMatchObject({ state: 'open', halfOpenInFlight: false });
   });
 });
 

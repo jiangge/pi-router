@@ -231,6 +231,28 @@ describe('route executor', () => {
       expect(tryAcquireQuotaProbe).not.toHaveBeenCalled();
     });
 
+    it('a throwing getQuotaBlock fails open and the route is attempted (H1)', async () => {
+      const d = deps({ getQuotaBlock: () => { throw Object.assign(new Error('EPERM: rename'), { code: 'EPERM' }); } });
+      const result = await executeRouteAttempt(params(), d);
+      expect(result.status).toBe('succeeded');
+      expect(d.forward).toHaveBeenCalled();
+    });
+
+    it('a throwing tryAcquireQuotaProbe is a lost probe: route skipped, half-open slot released (H1)', async () => {
+      const breaker: CircuitBreaker = { circuits: new Map([['k', { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 }]]), failureThreshold: 5, resetTimeoutMs: 120_000, enabled: true };
+      const d = deps({
+        canAttempt: () => canAttemptCircuit(breaker, 'k'),
+        releaseCircuit: vi.fn(() => releaseCircuitProbe(breaker, 'k')),
+        tryAcquireQuotaProbe: () => { throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }); },
+      });
+      const result = await executeRouteAttempt(params(), d);
+      expect(result).toMatchObject({ status: 'skipped', reason: 'quota-probe' });
+      expect(d.forward).not.toHaveBeenCalled();
+      expect(d.releaseCircuit).toHaveBeenCalledTimes(1);
+      expect(breaker.circuits.get('k')).toMatchObject({ state: 'open', halfOpenInFlight: false });
+      expect(breaker.circuits.get('k')!.nextRetryTime).toBeLessThanOrEqual(Date.now());
+    });
+
     it('a quota failure on a half-open circuit releases the slot instead of reopening (M-1)', async () => {
       const breaker: CircuitBreaker = { circuits: new Map([['k', { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 }]]), failureThreshold: 5, resetTimeoutMs: 120_000, enabled: true };
       const updateHealth = vi.fn();
