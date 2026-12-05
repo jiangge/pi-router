@@ -27,6 +27,7 @@ Pi 的智能路由层，提供多级故障转移与可观测性。
 - 模型降级与上下文迁移
 - 按延迟、能力、成本或手动顺序的智能路由
 - 熔断器与冷却保护
+- **配额感知冷却** — 提供商配额拒绝（Claude 5h/7d 窗口、Codex 用量上限）按账号或模型家族冷却到提供商给出的重置时间，所有别名、所有 pi 进程共享，到期后自动回到首选顺序
 - **持久化粘性路由** — 记住上次成功的通道，重启后仍有效
 - 决策日志、延迟追踪与健康监控
 - 底部状态栏显示当前活跃的提供商通道
@@ -165,7 +166,9 @@ pi-router 会：
 ```text
 /router status           # 显示配置摘要
 /router list             # 列出已配置的路由模型
-/router explain          # 显示故障、延迟、健康、熔断状态
+/router explain          # 显示故障、延迟、健康、熔断状态、配额冷却
+/router quota            # 显示提供商配额冷却（作用域、窗口、来源、重置时间）
+/router quota clear <s>  # 提前解除某个配额作用域（或 all），同时清除相关别名冷却
 /router decisions        # 显示最近的路由决策
 /router probes           # 显示后台健康探测结果
 /router pricing          # 显示各通道定价明细
@@ -177,7 +180,7 @@ pi-router 会：
 /router sticky           # 显示当前粘性路由记录
 /router sticky clear     # 清除所有粘性记录（从头开始路由）
 /router sticky clear <m> # 清除指定模型的粘性记录
-/router reset            # 重置路由指针到链条 index 0（粘性 + 活动通道 + 冷却 + 熔断 + 失败历史）
+/router reset            # 重置路由指针到链条 index 0（粘性 + 活动通道 + 冷却 + 熔断 + 失败历史 + 配额冷却）
 /router reset auto       # 同上，作用于 auto 链
 /router reset <m>        # 同上，作用于单个模型（重载后依然生效）
 ```
@@ -270,6 +273,84 @@ custom:       按 customOrder 中显式配置的 model@channel 顺序尝试
 成功 -> 关闭
 失败 -> 再次开启
 ```
+
+### 配额冷却
+
+配额属于账号或模型家族，而不是某个路由别名。`router/expert`、`router/heavy`、
+`router/normal` 都优先使用同一个 Claude 订阅时，一次配额拒绝会同时冷却它们，
+时长正好是提供商给出的重置时间：
+
+```text
+expert → claude-bridge: "Claude quota exceeded — rate limit (seven_day)"
+         + anthropic-ratelimit-unified-status: rejected, reset: <7d 重置时间>
+    ↓ 记录作用域 account:provider:claude-bridge，直到 <reset + 30s>
+heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-codex
+    ↓ 重置时间已过
+下一个请求 → 只放行一个探测请求到 Claude（其余请求继续走 Codex）
+    ↓ 探测成功输出内容 → 清除作用域，粘性/亲和回到 Claude
+```
+
+- **重置时间来源**：pi-router 包装每次上游调用的 `onResponse`，读取
+  `anthropic-ratelimit-unified-*` 头（pi-claude-bridge 根据 Claude Code 限流事件重建，
+  或原生 Anthropic API 返回）。使用被拒窗口的 `reset`，并延长到其他已满的计划窗口
+  （5h 已重置但 7d 仍满时，冷却到 7d 重置）。也会使用 Codex 的相对时间提示
+  `Try again in ~N min`。普通 HTTP 429 + `Retry-After` 在开启
+  `failoverBudget.respectRetryAfter` 时按模型作用域冷却。bridge 错误文本里的
+  `resets 10:00:00` 没有日期和时区，从不解析。
+- **作用域**：5h / 7d / overage 窗口为 `account:<label>`（配置的标签）或
+  `account:provider:<provider>`；每家族周窗口为 `<account>/family:opus|sonnet`
+  （只触发 Opus 周上限时 Sonnet 仍可用）；单模型限制为 `model:<provider>#<model>`。
+- **没有元数据？** 保持现有行为：对失败的别名应用配置的固定冷却。若错误文本带有
+  claim（bridge）或 Codex 用量上限代码，则把固定冷却应用到账号/家族作用域。
+- **共享且持久**：冷却保存在 `<agentDir>/pi-router/quota-cooldowns.json`
+  （权限 0600，加锁写入），交互式 pi、pi-proxy-gateway 与重启后都能看到。
+- **到期恢复首选**：因配额被挤到备用路由的粘性、亲和、模型组与 auto 记录会记住作用域；
+  作用域失效后，在下一个请求边界释放——新的用户轮次，或最后一条消息来自用户的请求
+  （网关请求），不会在工具循环中途切换（超长自主工具循环有 30 分钟兜底释放）。
+- 配额失败不计入熔断器和健康状态。
+- 健康探测与摘要生成会跳过被配额阻断的账号。
+
+通过可选的顶层 `quota` 配置（所有字段可选）：
+
+```json
+"quota": {
+  "enabled": true,
+  "providers": {
+    "claude-bridge": { "account": "claude-main" },
+    "anthropic": { "account": "claude-main" },
+    "openai-codex": { "scope": "account" }
+  },
+  "allowOverage": true,
+  "maxResetMs": 691200000
+}
+```
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `enabled` | `true` | 设为 `false` 完全关闭配额冷却 |
+| `providers.<id>.account` | provider id | 共享标签：同一订阅下的 provider（如 `claude-bridge` 与原生 `anthropic`）共享一个冷却 |
+| `providers.<id>.scope` | `account` | `model` 强制该 provider 按模型冷却 |
+| `allowOverage` | `true` | 被拒窗口仍由 Extra Usage 承接时不冷却；设为 `false` 则改为故障转移，不消耗 Extra Usage |
+| `maxResetMs` | 8 天 | 提供商重置时间上限（普通 `Retry-After` 仍为 24 小时上限） |
+
+该配置严格校验；配置无效时会提示并关闭配额冷却，但路由照常工作。
+
+`/router quota` 与 `/router explain` 的 “Quota Cooldowns” 部分显示每个作用域的窗口、
+来源（`bridge-unified-headers`、`anthropic-429`、`retry-after`、`codex-text`、`fixed`）、
+本地时区的绝对重置时间、记录时间以及受影响的路由。所有路由都被配额阻断时，错误信息会给出
+重置时间（或 “reset passed, probe in progress”）。
+
+**已知限制**
+
+- 第一个撞上拒绝的进行中请求仍会失败转移（只有提供商响应后才知道）。函数调用轮次中，
+  bridge 可能把响应后的拒绝留到下一次调用，每个账号最多多一次失败的续写。
+- Codex 默认使用 WebSocket 传输，不会调用 `onResponse`；Codex 的重置时间只能尽力从
+  错误文本获取（暂未使用 `x-codex-*` 头）。
+- 每个作用域取 `max(until)`，不会提前缩短；重置时间过长（8 天上限、未知 claim）时用
+  `/router quota clear <scope>` 解除。
+- 只发送工具续写的会话会保留被挤开的粘性记录，直到下一条用户消息（或 30 分钟兜底释放）。
+- 超过 `maxResetMs` 的重置（如按月的 overage 限额）会被截断：每 8 天多尝试一次。
+- 未知 claim 名按整个账号处理（只记录一次日志）。
 
 ### 上下文迁移
 

@@ -1652,6 +1652,7 @@ function writeConfigReadme(configPath: string): void {
 - \`footer.statusLine\`: 默认 true；仅在禁用替换 footer 时控制简短状态项
 - \`summaryMaxTokens\`: AI 摘要目标上限（默认 2000）
 - \`models[].channels\`: 通道尝试顺序，从左到右
+- \`quota\`: 配额冷却（默认开启）。\`providers.<id>.account\` 共享账号标签，\`scope: "model"\` 按模型冷却，\`allowOverage\`、\`maxResetMs\`；查看/解除用 \`/router quota\` 与 \`/router quota clear <scope>\`
 
 ## 通道分类规则
 

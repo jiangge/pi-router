@@ -27,6 +27,7 @@ English | [简体中文](./README.zh-CN.md)
 - Model fallback with context transfer
 - Smart routing by latency, capability, cost, or manual order
 - Circuit breaker and cooldown protection
+- **Quota-aware cooldowns** — a provider quota rejection (Claude 5h/7d windows, Codex usage limits) cools down the whole account or model family until the provider-reported reset, shared by every alias and every pi process, then returns to your preferred order
 - **Persistent sticky routing** — remembers the last successful channel across restarts
 - Decision logging, latency tracking, and health monitoring
 - Footer status showing the active provider channel
@@ -208,7 +209,9 @@ Shortcuts:
 ```text
 /router status           # Show config summary
 /router list             # List configured router models
-/router explain          # Show failures, latency, health, circuits
+/router explain          # Show failures, latency, health, circuits, quota cooldowns
+/router quota            # Show provider quota cooldowns (scope, window, source, reset time)
+/router quota clear <s>  # Lift one quota scope early (or `all`); also clears its alias cooldowns
 /router decisions        # Show recent routing decisions
 /router probes           # Show background health probe results
 /router pricing          # Show per-channel pricing breakdown
@@ -220,7 +223,7 @@ Shortcuts:
 /router sticky           # Show current sticky routing records
 /router sticky clear     # Clear all sticky records (re-route from beginning)
 /router sticky clear <m> # Clear sticky record for a specific model
-/router reset            # Reset routing pointer to chain index 0 (sticky + active channel + cooldowns + circuits + failures)
+/router reset            # Reset routing pointer to chain index 0 (sticky + active channel + cooldowns + circuits + failures + quota cooldowns)
 /router reset auto       # Same, scoped to the auto chain
 /router reset <m>        # Same, scoped to one model (persists across /reload)
 ```
@@ -314,6 +317,104 @@ Half-open: allow a test request
 Success -> closed
 Failure -> open again
 ```
+
+### Quota Cooldowns
+
+Provider quotas belong to an account or a model family, not to a router alias.
+When `router/expert`, `router/heavy` and `router/normal` all prefer the same
+Claude subscription, one quota rejection now cools down all of them at once,
+for exactly as long as the provider says:
+
+```text
+expert → claude-bridge: "Claude quota exceeded — rate limit (seven_day)"
+         + anthropic-ratelimit-unified-status: rejected, reset: <7d reset>
+    ↓ records scope account:provider:claude-bridge until <reset + 30s>
+heavy / normal → skip claude-bridge (skipped: quota) → openai-codex directly
+    ↓ provider reset passes
+next request → one probe to Claude (others keep using Codex meanwhile)
+    ↓ probe streams content → scope cleared, pins return to Claude
+```
+
+- **Where the reset comes from.** pi-router wraps each upstream call's
+  `onResponse` and reads `anthropic-ratelimit-unified-*` headers (rebuilt by
+  pi-claude-bridge from Claude Code rate-limit events, or sent by the native
+  Anthropic API). It uses the rejected window's `reset`, extended to any other
+  full plan window (5h reset but 7d still full blocks until the 7d reset).
+  Codex's relative `Try again in ~N min` text is also used. A plain HTTP 429 +
+  `Retry-After` becomes a model-scoped cooldown when
+  `failoverBudget.respectRetryAfter` is on. The bridge's absolute
+  `resets 10:00:00` text has no date or zone and is never parsed.
+- **Scopes.** `account:<label>` (a configured label) or
+  `account:provider:<provider>` for 5h / 7d / overage windows;
+  `<account>/family:opus|sonnet` for the per-family weekly windows (Sonnet
+  keeps working when only the Opus weekly cap is hit); `model:<provider>#<model>`
+  for single-model limits.
+- **No metadata?** Existing behaviour is kept: the configured fixed cooldown on
+  the failing alias. When the error text names the claim (bridge) or carries a
+  Codex usage-limit code, that fixed cooldown is applied at the account /
+  family scope instead.
+- **Shared and persistent.** Cooldowns live in
+  `<agentDir>/pi-router/quota-cooldowns.json` (mode 0600, written under a lock
+  file), so interactive pi, pi-proxy-gateway and restarts all see them.
+- **Preference restored at the reset.** Sticky, affinity, group and auto pins
+  that moved to the fallback because of a quota remember the scope. Once it is
+  no longer active they are dropped at the next request boundary — a new user
+  turn, or a request whose last message is the user's (gateway requests), never
+  in the middle of a tool loop (with a 30-minute safety release for very long
+  autonomous loops).
+- Quota failures do not count toward the circuit breaker or route health.
+- Health probes and summary generation skip quota-blocked accounts.
+
+Configure it with the optional top-level `quota` block (all fields optional):
+
+```json
+"quota": {
+  "enabled": true,
+  "providers": {
+    "claude-bridge": { "account": "claude-main" },
+    "anthropic": { "account": "claude-main" },
+    "openai-codex": { "scope": "account" }
+  },
+  "allowOverage": true,
+  "maxResetMs": 691200000
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Turn quota cooldowns off entirely with `false` |
+| `providers.<id>.account` | provider id | Shared label: providers on the same subscription (e.g. `claude-bridge` and native `anthropic`) share one cooldown |
+| `providers.<id>.scope` | `account` | `model` forces model-scoped cooldowns for that provider |
+| `allowOverage` | `true` | A rejected window still served from Extra Usage records no cooldown. Set `false` to fail over instead of spending Extra Usage |
+| `maxResetMs` | 8 days | Upper bound for a provider reset (plain `Retry-After` stays capped at 24h) |
+
+The block is validated strictly; an invalid block is reported and quota
+cooldowns are disabled, but routing keeps working.
+
+`/router quota` and the "Quota Cooldowns" section of `/router explain` show each
+scope with its window, source (`bridge-unified-headers`, `anthropic-429`,
+`retry-after`, `codex-text`, `fixed`), absolute reset in local time with zone,
+when it was recorded, and which routes it blocks. When every route is
+quota-blocked, the error names the reset time (or "reset passed, probe in
+progress").
+
+**Known limitations**
+
+- The first in-flight request that hits the rejection still fails over (it is
+  only known after the provider answers). In function-calling turns the bridge
+  may hold a post-response rejection until the next call, costing at most one
+  failed continuation per account.
+- Codex uses WebSocket transport by default, which never calls `onResponse`;
+  Codex resets are therefore best-effort from the error text (`x-codex-*`
+  headers are not used yet).
+- Per-scope `max(until)` never shortens an entry early; a reset that turns out
+  to be too long (8-day clamp, unexpected claim) is lifted with
+  `/router quota clear <scope>`.
+- A displaced pin in a session that only ever sends tool continuations is kept
+  until the next user message (or the 30-minute safety release).
+- Resets beyond `maxResetMs` (e.g. monthly overage limits) are truncated: one
+  extra attempt every 8 days.
+- Unknown claim names are treated as account-wide (logged once).
 
 ### Context Transfer
 

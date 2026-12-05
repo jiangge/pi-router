@@ -5,6 +5,35 @@ All notable changes to pi-router will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Quota-aware, account-scoped cooldowns (#13). A provider quota rejection now cools down the whole account (`account:<label>` or `account:provider:<provider>`), a Claude model family (`…/family:opus|sonnet`) or a single model (`model:<provider>#<model>`) until the provider-reported reset, instead of every router alias paying its own fixed 300 s cooldown. Resets come from `anthropic-ratelimit-unified-*` headers observed through a per-call `onResponse` wrapper (pi-claude-bridge and native Anthropic), Codex's relative `Try again in ~N min` hint, or `Retry-After` (model scope, with `failoverBudget.respectRetryAfter`). Cooldowns are shared across aliases, router sessions and processes (interactive pi and pi-proxy-gateway) through `<agentDir>/pi-router/quota-cooldowns.json` and survive restarts.
+- At the reset a single probe request is admitted per scope (others keep using the fallback), and sticky / affinity / group / auto pins that were displaced by the quota return to the configured preference at the next request boundary.
+- Optional top-level `quota` config block: `enabled`, `providers.<id>.account` (shared label, e.g. `claude-bridge` and `anthropic` on one subscription), `providers.<id>.scope` (`account` | `model`), `allowOverage` (default `true`), `maxResetMs` (default 8 days). Strictly validated; an invalid block disables quota cooldowns without disabling routing.
+- `/router quota` lists quota scopes (window, source, absolute local reset time, blocked routes); `/router quota clear <scope|all>` lifts them early, together with the affected alias cooldowns. `/router explain` gains a "Quota Cooldowns" section and shows failure `retryAt` as local ISO time with zone; final errors name the reset time or "probe in progress" when every route is quota-blocked.
+
+### Changed
+
+- pi-claude-bridge `Claude quota exceeded` and Codex / Claude Code usage-limit messages are classified as `quota-exhausted` (previously `rate-limit` / `unknown`). Without reset metadata the existing alias-scoped fixed cooldown is kept, except that a bridge message naming its window, or a Codex usage-limit code, applies that fixed cooldown at the account/family scope.
+- Quota-exhausted failures no longer count toward the circuit breaker or route health (a half-open probe slot is released instead), so a route comes back promptly at its reset.
+- An alias cooldown set by a quota failure never outlives the quota scope's reset.
+- `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement.
+- Health probes and AI summary model selection skip quota-blocked accounts.
+
+### Fixed
+
+- Numeric `Retry-After` values were never parsed as seconds: the regex matched a literal backslash and the value fell through to `Date.parse`, which reads `"3600"` as the year 3600 and produced a 24 h cooldown. Pure numbers are now seconds; HTTP-dates and `retry-after-ms` are supported.
+- Streaming failures now recover `Retry-After` from the provider response (stream error events carry no headers).
+
+### Known limitations
+
+- The first in-flight request that hits a rejection still fails over; in function-calling turns the bridge may hold a post-response rejection until the next call (at most one failed continuation per account).
+- Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text.
+- `max(until)` per scope never shortens an entry early; use `/router quota clear`. Resets beyond `maxResetMs` are truncated.
+- A displaced pin in a session that only sends tool continuations is kept until the next user message (30-minute safety release).
+
 ## [0.6.2] - 2026-11-15
 
 ### Changed
