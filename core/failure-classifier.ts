@@ -60,6 +60,14 @@ export function structuredFailure(error: unknown, now = Date.now()): FailureClas
   };
 }
 
+/**
+ * Codex `usage_limit_reached` as pi-ai's Codex WebSocket transport reports it
+ * (`Codex error: ${server message}`). Only the `Codex error:` prefix, which
+ * pi-ai adds for the openai-codex provider alone, makes the generic sentence a
+ * Codex quota signal (R-L1).
+ */
+export const CODEX_WS_USAGE_LIMIT = /(?:^|:\s*)Codex error:\s*the usage limit has been reached\b/i;
+
 export function classifyFailure(error: string): FailureClassification {
   const text = error || "";
   const lower = text.toLowerCase();
@@ -98,8 +106,10 @@ export function classifyFailure(error: string): FailureClassification {
   // pi-claude-bridge prefixes subscription-window rejections with this exact phrase.
   if (/(?:^|:\s)Claude quota exceeded\b/.test(text)) return {kind:'quota-exhausted',retryable:false};
   // Codex (pi-ai openai-codex-responses) and Claude Code usage-limit wording.
-  // pi-ai's Codex WebSocket transport surfaces the raw server message (`Codex error: The usage limit has been reached`).
-  if (/hit your (?:chatgpt )?usage limit|usage_limit_reached|usage_not_included|out of extra usage|hit your (?:weekly|session) limit|\bthe usage limit has been reached\b/i.test(text)) return {kind:'quota-exhausted',retryable:false};
+  if (/hit your (?:chatgpt )?usage limit|usage_limit_reached|usage_not_included|out of extra usage|hit your (?:weekly|session) limit/i.test(text)) return {kind:'quota-exhausted',retryable:false};
+  // pi-ai's Codex WebSocket transport surfaces the raw server message as `Codex error: The usage limit has been reached`.
+  // The bare sentence is generic English other providers may use, so it counts only with that prefix (R-L1).
+  if (CODEX_WS_USAGE_LIMIT.test(text)) return {kind:'quota-exhausted',retryable:false};
   if (/insufficient_credits|credit balance.*(?:low|exhausted)|insufficient balance/i.test(text)) return {kind:'credit-exhausted',retryable:false};
 
   if (

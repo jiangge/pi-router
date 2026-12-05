@@ -22,6 +22,7 @@ import {
   type QuotaRecordOp,
 } from '../core/quota-cooldown.js';
 import { resolveQuotaSettings, type QuotaConfig } from '../core/quota-config.js';
+import { classifyFailure } from '../core/failure-classifier.js';
 
 const H = 3_600_000;
 const DAY = 24 * H;
@@ -501,6 +502,21 @@ describe('failure text and failure plans', () => {
       .toEqual({ code: 'usage_limit_reached', relativeMs: 1_800_000 });
     const plan = planQuotaFailure({ ...base, provider: 'openai-codex', modelId: 'gpt-5', error: 'Codex error: The usage limit has been reached', details: { kind: 'quota-exhausted', retryable: false } });
     expect(plan.records).toEqual([expect.objectContaining({ scope: 'account:provider:openai-codex', until: T0 + 300_000, source: 'fixed' })]);
+  });
+
+  it('R-L1: the generic usage-limit sentence from other providers never cools down the account', () => {
+    for (const [provider, error] of [
+      ['openrouter', '429 The usage limit has been reached for this key'],
+      ['some-proxy', 'Error: the usage limit has been reached, please upgrade your plan'],
+    ]) {
+      expect(parseQuotaFailureText(error).codex).toBeUndefined();
+      const details = classifyFailure(error);
+      expect(details.kind).not.toBe('quota-exhausted');
+      const plan = planQuotaFailure({ ...base, provider, modelId: 'm', error, details });
+      expect(plan.records).toEqual([]);
+      // Even if a caller had classified it as quota-exhausted, no account scope is derived from the text.
+      expect(planQuotaFailure({ ...base, provider, modelId: 'm', error, details: { kind: 'quota-exhausted', retryable: false } }).records).toEqual([]);
+    }
   });
 
   it('parses the bridge claim exactly and the Codex hints', () => {

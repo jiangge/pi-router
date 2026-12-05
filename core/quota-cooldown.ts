@@ -24,7 +24,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicWriteFileSync } from './atomic-file.js';
-import { parseRetryAfter, type FailureClassification } from './failure-classifier.js';
+import { CODEX_WS_USAGE_LIMIT, parseRetryAfter, type FailureClassification } from './failure-classifier.js';
 import { DEFAULT_QUOTA_MAX_RESET_MS, RETRY_AFTER_MAX_MS, type QuotaSettings } from './quota-config.js';
 
 export type QuotaSource = 'bridge-unified-headers' | 'anthropic-429' | 'retry-after' | 'codex-text' | 'fixed';
@@ -890,15 +890,15 @@ export type QuotaFailureText = {
   codex?: { relativeMs?: number; code?: string };
 };
 
-/** Server wording of Codex `usage_limit_reached`, as surfaced on pi-ai's WebSocket transport. */
-const CODEX_WS_USAGE_LIMIT_MESSAGE = /\bthe usage limit has been reached\b/i;
-const CODEX_USAGE_LIMIT_TEXT = /hit your (?:chatgpt )?usage limit|out of extra usage|hit your (?:weekly|session) limit|usage_limit_reached|usage_not_included|\bthe usage limit has been reached\b/i;
+const CODEX_USAGE_LIMIT_TEXT = /hit your (?:chatgpt )?usage limit|out of extra usage|hit your (?:weekly|session) limit|usage_limit_reached|usage_not_included/i;
 
 export function parseQuotaFailureText(text: string): QuotaFailureText {
   const result: QuotaFailureText = {};
   const claim = /^\s*Claude quota exceeded\s*[—–-]+\s*rate limit \(([a-z0-9_]+)\)/.exec(text || '')?.[1];
   if (claim) result.claim = claim;
-  const codexText = CODEX_USAGE_LIMIT_TEXT.test(text || '');
+  // The WebSocket sentence counts only with pi-ai's `Codex error:` prefix (R-L1).
+  const codexWs = CODEX_WS_USAGE_LIMIT.test(text || '');
+  const codexText = codexWs || CODEX_USAGE_LIMIT_TEXT.test(text || '');
   if (codexText) {
     const minutes = /Try again in ~(\d+(?:\.\d+)?) min/i.exec(text)?.[1];
     // Raw error payloads (WebSocket `Codex error: {...}` when the event had no message) may carry the reset.
@@ -906,7 +906,7 @@ export function parseQuotaFailureText(text: string): QuotaFailureText {
     const code = /usage_limit_reached|usage_not_included/i.exec(text)?.[0]?.toLowerCase()
       // pi-ai's WebSocket transport surfaces the server message (`Codex error: The usage limit has been
       // reached`) and drops the `usage_limit_reached` code; that sentence is the code's server wording (L4).
-      ?? (CODEX_WS_USAGE_LIMIT_MESSAGE.test(text) ? 'usage_limit_reached' : undefined);
+      ?? (codexWs ? 'usage_limit_reached' : undefined);
     const relativeMs = minutes !== undefined ? Number(minutes) * 60_000
       : resetsInSeconds !== undefined ? Number(resetsInSeconds) * 1000 : undefined;
     result.codex = {

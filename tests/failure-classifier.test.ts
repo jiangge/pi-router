@@ -50,6 +50,13 @@ describe('quota classification (issue #13)', () => {
     ]) expect(classifyFailure(text).kind).toBe('quota-exhausted');
   });
 
+  it('treats "the usage limit has been reached" as quota only with pi-ai\'s `Codex error:` prefix (R-L1)', () => {
+    expect(classifyFailure('Error: Codex error: The usage limit has been reached').kind).toBe('quota-exhausted');
+    expect(classifyFailure('429 The usage limit has been reached for this key').kind).toBe('rate-limit');
+    expect(classifyFailure('Error: the usage limit has been reached, please upgrade your plan').kind).toBe('unknown');
+    expect(classifyFailure('OpenRouter error: The usage limit has been reached').kind).toBe('unknown');
+  });
+
   it('only treats window names as quota inside the bridge prefix (L6)', () => {
     expect(classifyFailure('429 rate limit for five_hour bucket').kind).toBe('rate-limit');
     expect(classifyFailure('seven_day report generated').kind).toBe('unknown');
