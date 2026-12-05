@@ -10,10 +10,19 @@ import {
   type RelayProviderStreamResult,
 } from "./stream-relay.js";
 
+export type RouteAttemptSkipReason = "cooldown" | "circuit" | "capability" | "quota" | "quota-probe";
+
 export type RouteAttemptExecutionResult =
-  | { status: "skipped"; reason: "cooldown" | "circuit" | "capability" }
+  | { status: "skipped"; reason: RouteAttemptSkipReason; scope?: string; until?: number }
   | { status: "succeeded"; latencyMs: number }
-  | { status: "failed"; error: string; aborted: boolean; committed: boolean };
+  | { status: "failed"; error: string; aborted: boolean; committed: boolean; quotaScope?: string };
+
+/** Provider quota scope blocking a route (issue #13). `probe`: reset passed, another request is probing. */
+export type RouteQuotaBlock = { kind: "active" | "probe"; scope: string; until: number };
+
+export type RouteQuotaAcquire =
+  | { ok: true }
+  | { ok: false; reason: "quota" | "quota-probe"; scope: string; until?: number };
 
 export type RouteAttemptRoute<TModel> = {
   routeKey: string;
@@ -22,6 +31,10 @@ export type RouteAttemptRoute<TModel> = {
 };
 
 export type RouteAttemptDependencies<TModel, TModelConfig, TConfig> = {
+  /** Pure quota check; runs before the alias cooldown and canAttempt (which mutates half-open state). */
+  getQuotaBlock?: (route: RouteAttemptRoute<TModel>) => RouteQuotaBlock | undefined;
+  /** Leases expired-unresolved quota scopes; runs after canAttempt and immediately before onAdmitted. */
+  tryAcquireQuotaProbe?: (route: RouteAttemptRoute<TModel>) => RouteQuotaAcquire;
   getCooldownEnd: (stateModelId: string, routeKey: string) => number | undefined;
   canAttempt: (stateModelId: string, routeKey: string) => boolean;
   forward: (
@@ -78,6 +91,12 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
     onSuccess,
   } = params;
   const routeKey = route.routeKey;
+  const quotaBlock = deps.getQuotaBlock?.(route);
+  if (quotaBlock) {
+    const reason = quotaBlock.kind === "probe" ? "quota-probe" : "quota";
+    deps.debugLog?.(`Route ${route.routeLabel} blocked by quota scope ${quotaBlock.scope} (${reason}), skipping`);
+    return { status: "skipped", reason, scope: quotaBlock.scope, until: quotaBlock.until };
+  }
   const cooldownEnd = deps.getCooldownEnd(stateModelId, routeKey);
   if (cooldownEnd && Date.now() < cooldownEnd) {
     deps.debugLog?.(`Route ${route.routeLabel} in cooldown, skipping`);
@@ -86,6 +105,13 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
   if (!deps.canAttempt(stateModelId, routeKey)) {
     deps.debugLog?.(`Circuit breaker open for ${route.routeLabel}, skipping`);
     return { status: "skipped", reason: "circuit" };
+  }
+  const acquired = deps.tryAcquireQuotaProbe?.(route);
+  if (acquired && !acquired.ok) {
+    const lease = acquired as Extract<RouteQuotaAcquire, { ok: false }>;
+    deps.releaseCircuit(stateModelId, routeKey);
+    deps.debugLog?.(`Route ${route.routeLabel} quota scope ${lease.scope} unavailable (${lease.reason}), skipping`);
+    return { status: "skipped", reason: lease.reason, scope: lease.scope, ...(lease.until !== undefined ? { until: lease.until } : {}) };
   }
 
   onAdmitted?.();
@@ -100,10 +126,9 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
       deps.releaseCircuit(stateModelId, routeKey);
     } else {
       const details = structuredFailure(err);
-      if (details.status !== undefined || details.retryAt !== undefined || (err as any)?.code) deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details);
+      if (details.status !== undefined || details.retryAt !== undefined || (err as any)?.code || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted') deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details);
       else deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
-      deps.updateHealth(stateModelId, routeKey, false);
-      deps.recordCircuit(stateModelId, routeKey, false);
+      recordUnhealthy(deps, stateModelId, routeKey, details);
     }
     return { status: "failed", error, aborted, committed: false };
   }
@@ -131,8 +156,26 @@ export async function executeRouteAttempt<TModel, TModelConfig, TConfig>(
     const details = (relayResult as any).details as FailureClassification | undefined;
     if (details && (details.status !== undefined || details.retryAt !== undefined || details.kind === 'quota-exhausted' || details.kind === 'credit-exhausted')) deps.recordFailure(stateModelId, routeKey, error, config, modelConfig, details);
     else deps.recordFailure(stateModelId, routeKey, error, config, modelConfig);
-    deps.updateHealth(stateModelId, routeKey, false);
-    deps.recordCircuit(stateModelId, routeKey, false);
+    recordUnhealthy(deps, stateModelId, routeKey, details);
   }
   return { status: "failed", error, aborted, committed };
+}
+
+/**
+ * A provider quota is not route ill-health: release a half-open slot instead
+ * of reopening the circuit, and leave health untouched, so the route returns
+ * promptly at the quota reset.
+ */
+function recordUnhealthy<TModel, TModelConfig, TConfig>(
+  deps: RouteAttemptDependencies<TModel, TModelConfig, TConfig>,
+  stateModelId: string,
+  routeKey: string,
+  details: FailureClassification | undefined,
+): void {
+  if (details?.kind === 'quota-exhausted') {
+    deps.releaseCircuit(stateModelId, routeKey);
+    return;
+  }
+  deps.updateHealth(stateModelId, routeKey, false);
+  deps.recordCircuit(stateModelId, routeKey, false);
 }
