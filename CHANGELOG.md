@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement.
 - Health probes and AI summary model selection skip quota-blocked accounts.
 - A plain `Retry-After` model cooldown needs no single-flight probe once it has passed.
-- Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`) never fail a request: the store keeps the operation in memory and retries it later, and routing fails open.
+- Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`, a read-only or permission-denied config dir) never fail a request: the store keeps the operation in memory and retries it later (at most 256 queued operations, coalesced per scope), and routing fails open. While another process holds the lock an expiry probe falls back; while the store cannot be written at all the probe is still sent under a process-local lease, so an expired quota is never blocked indefinitely.
 
 ### Fixed
 
@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known limitations
 
 - The first in-flight request that hits a rejection still fails over; in function-calling turns the bridge may hold a post-response rejection until the next call (at most one failed continuation per account).
-- Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text. pi-ai's WebSocket error text (`Codex error: The usage limit has been reached`) carries no code or reset; it is recognised and applies the fixed cooldown at the account scope, and any other WebSocket wording falls back to the alias cooldown.
+- Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text. pi-ai's WebSocket error text (`Codex error: The usage limit has been reached`) carries no code or reset; it is recognised only with the `Codex error:` prefix and applies the fixed cooldown at the account scope. The same sentence from other providers is not a quota signal, and any other WebSocket wording falls back to the alias cooldown.
 - `/router quota clear` lifts shared quota scopes in every process, but only clears the current process's in-memory alias cooldowns.
+- Quota operations that could not be written yet are lost if the process exits before the store is writable again; while the store is unwritable, single-flight expiry probes hold only within one process.
 - On Windows the quota file's POSIX modes (0600/0700) have no effect.
 - `max(until)` per scope never shortens an entry early; use `/router quota clear`. Resets beyond `maxResetMs` are truncated.
 - A displaced pin in a session that only sends tool continuations is kept until the next user message (30-minute safety release).

@@ -358,12 +358,23 @@ next request → one probe to Claude (others keep using Codex meanwhile)
   written under a lock file), so interactive pi, pi-proxy-gateway and restarts
   all see them. On Windows the POSIX modes are ignored and the file inherits
   the profile directory's permissions.
-- **Never blocks routing.** If the quota file cannot be written (a full disk,
-  or Windows `EPERM`/`EBUSY` while another process or a virus scanner holds it
-  open; Windows renames are retried briefly), the cooldown is kept in memory
-  for this process and written later, and an expiry probe that cannot be
-  recorded simply counts as "probe in progress" so the fallback is used. A
-  quota store error never fails a request.
+- **Fails open.** A quota store error never fails a request.
+  - If the quota file cannot be written (a read-only or permission-denied
+    directory, a full disk, or Windows `EPERM`/`EBUSY` while another process
+    or a virus scanner holds it open; Windows renames are retried briefly),
+    cooldowns are kept in memory for this process and written once the file is
+    writable again. At most 256 operations are queued (one per scope where
+    possible); anything still queued is lost when the process exits.
+  - While another process holds the lock, an expiry probe counts as "probe in
+    progress" and the fallback is used; the lock holder's probe decides.
+  - While the store cannot be written at all, the expiry probe is still sent,
+    with a lease kept in memory: only one request per scope probes in this
+    process, but other processes do not see the lease, so each may send its
+    own probe. An expired quota is never blocked indefinitely.
+  - After a lock or write failure the store waits about a second before using
+    the file again. When the lock was busy, expiry probes use the fallback
+    during that second, so an expired account is retried at most about once
+    per second while another process holds the lock.
 - **Preference restored at the reset.** Sticky, affinity, group and auto pins
   that moved to the fallback because of a quota remember the scope. Once it is
   no longer active they are dropped at the next request boundary — a new user
@@ -418,8 +429,10 @@ progress").
   Codex resets are therefore best-effort from the error text (`x-codex-*`
   headers are not used yet). On WebSocket, pi-ai reports the server message
   (`Codex error: The usage limit has been reached`) without its code or reset
-  time; this is recognised and blocks the account for the configured fixed
-  cooldown. Any other WebSocket wording falls back to the alias cooldown.
+  time; this exact `Codex error:` text is recognised and blocks the account
+  for the configured fixed cooldown. The same sentence from any other provider
+  is not treated as a quota, and any other WebSocket wording falls back to the
+  alias cooldown.
 - Per-scope `max(until)` never shortens an entry early; a reset that turns out
   to be too long (8-day clamp, unexpected claim) is lifted with
   `/router quota clear <scope>`.
