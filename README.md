@@ -23,6 +23,7 @@ English | [简体中文](./README.zh-CN.md)
 
 - **Auto Router mode** — select `router/auto` and let pi-router handle all routing automatically
 - **Specific model with routing** — select `router/your-model-id` to route one configured model across its channels, with failover, circuit breaker, sticky routing, and optional `fallbackModels`
+- **Virtual model groups** — define named groups such as `router/plan`, `router/execute`, `router/review` that appear in `/model` and fail over across member models in order, with optional per-member thinking effort (see [Named router groups](#named-router-groups))
 - Channel failover for the same model across different providers
 - Model fallback with context transfer
 - Smart routing by latency, capability, cost, or manual order
