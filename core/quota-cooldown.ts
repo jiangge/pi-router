@@ -863,12 +863,18 @@ export function observeQuotaResponse(
     const now = ctx.now ?? Date.now();
     ctx.store.setHorizon(ctx.settings.maxResetMs);
     const evaluation = evaluateUnifiedHeaders(headers, response?.status, ctx.provider, ctx.modelId, ctx.settings, now, ctx.log);
+    const applied: QuotaRecordOp[] = [];
     for (const record of evaluation.records) {
+      // L1: a reset already in the past (stale header, clock skew) records nothing,
+      // so it must not suppress the text/claim-based fallback in planQuotaFailure.
+      const until = Math.min(record.until, now + record.capMs);
+      if (!(until > now)) continue;
       ctx.store.record(record);
-      stash.recorded.push({ scope: record.scope, until: Math.min(record.until, now + record.capMs) });
+      stash.recorded.push({ scope: record.scope, until });
+      applied.push(record);
     }
     if (evaluation.familyMismatch) stash.familyMismatch = evaluation.familyMismatch;
-    if (evaluation.records.length) ctx.log?.(`quota rejection recorded: ${evaluation.records.map(r => `${r.scope} until ${new Date(r.until).toISOString()}`).join(', ')}`);
+    if (applied.length) ctx.log?.(`quota rejection recorded: ${applied.map(r => `${r.scope} until ${new Date(r.until).toISOString()}`).join(', ')}`);
   } catch (error) {
     ctx.log?.(`quota onResponse handling failed: ${String(error)}`);
   }
@@ -884,16 +890,27 @@ export type QuotaFailureText = {
   codex?: { relativeMs?: number; code?: string };
 };
 
+/** Server wording of Codex `usage_limit_reached`, as surfaced on pi-ai's WebSocket transport. */
+const CODEX_WS_USAGE_LIMIT_MESSAGE = /\bthe usage limit has been reached\b/i;
+const CODEX_USAGE_LIMIT_TEXT = /hit your (?:chatgpt )?usage limit|out of extra usage|hit your (?:weekly|session) limit|usage_limit_reached|usage_not_included|\bthe usage limit has been reached\b/i;
+
 export function parseQuotaFailureText(text: string): QuotaFailureText {
   const result: QuotaFailureText = {};
   const claim = /^\s*Claude quota exceeded\s*[—–-]+\s*rate limit \(([a-z0-9_]+)\)/.exec(text || '')?.[1];
   if (claim) result.claim = claim;
-  const codexText = /hit your (?:chatgpt )?usage limit|out of extra usage|hit your (?:weekly|session) limit|usage_limit_reached|usage_not_included/i.test(text || '');
+  const codexText = CODEX_USAGE_LIMIT_TEXT.test(text || '');
   if (codexText) {
     const minutes = /Try again in ~(\d+(?:\.\d+)?) min/i.exec(text)?.[1];
-    const code = /usage_limit_reached|usage_not_included/i.exec(text)?.[0]?.toLowerCase();
+    // Raw error payloads (WebSocket `Codex error: {...}` when the event had no message) may carry the reset.
+    const resetsInSeconds = /"?resets_in_seconds"?\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(text)?.[1];
+    const code = /usage_limit_reached|usage_not_included/i.exec(text)?.[0]?.toLowerCase()
+      // pi-ai's WebSocket transport surfaces the server message (`Codex error: The usage limit has been
+      // reached`) and drops the `usage_limit_reached` code; that sentence is the code's server wording (L4).
+      ?? (CODEX_WS_USAGE_LIMIT_MESSAGE.test(text) ? 'usage_limit_reached' : undefined);
+    const relativeMs = minutes !== undefined ? Number(minutes) * 60_000
+      : resetsInSeconds !== undefined ? Number(resetsInSeconds) * 1000 : undefined;
     result.codex = {
-      ...(minutes !== undefined ? { relativeMs: Number(minutes) * 60_000 } : {}),
+      ...(relativeMs !== undefined && Number.isFinite(relativeMs) ? { relativeMs } : {}),
       ...(code ? { code } : {}),
     };
   }

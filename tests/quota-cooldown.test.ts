@@ -386,6 +386,22 @@ describe('probe leases', () => {
 });
 
 describe('review fixes (L1, L2, L5)', () => {
+  it('L1: a rejected header whose reset is already past is not stashed as recorded, so the text fallback applies', () => {
+    const s = settings();
+    const store = newStore();
+    const stash = createQuotaStash();
+    observeQuotaResponse(stash, { status: 200, headers: unified({ status: 'rejected', 'representative-claim': 'seven_day', reset: sec(clock - 10 * 60_000) }) },
+      { store, settings: s, provider: 'claude-bridge', modelId: 'claude-opus-5-5', now: clock });
+    expect(stash.rejected).toBe(true);
+    expect(stash.recorded).toEqual([]);
+    expect(store.entries()).toEqual([]);
+    const plan = planQuotaFailure({
+      settings: s, provider: 'claude-bridge', modelId: 'claude-opus-5-5', now: clock, configuredCooldownMs: 300_000, stash,
+      error: 'Claude quota exceeded — rate limit (seven_day) — resets 10:00:00: x', details: { kind: 'quota-exhausted', retryable: false },
+    });
+    expect(plan.records).toEqual([expect.objectContaining({ scope: 'account:provider:claude-bridge', until: clock + 300_000, source: 'fixed' })]);
+  });
+
   it('L2: the horizon clamp is applied the same way by readers, acquire, record and GC', () => {
     const file = path.join(dir, 'quota-cooldowns.json');
     const entry = { scope: 's', until: T0 + 30 * DAY, recordedAt: T0 - 9 * DAY, reason: 'x', source: 'fixed' };
@@ -476,6 +492,16 @@ describe('lock handling (L4-7, L3-1)', () => {
 describe('failure text and failure plans', () => {
   const s = settings();
   const base = { settings: s, configuredCooldownMs: 300_000, now: T0 };
+
+  it('L4: Codex WebSocket usage-limit text (pi-ai `Codex error: <server message>`) is quota text with the code inferred', () => {
+    // pi-ai openai-codex-responses mapCodexEvents: `Codex error: ${message || code || JSON.stringify(event)}`.
+    expect(parseQuotaFailureText('Codex error: The usage limit has been reached').codex).toEqual({ code: 'usage_limit_reached' });
+    expect(parseQuotaFailureText('Codex error: usage_limit_reached').codex).toEqual({ code: 'usage_limit_reached' });
+    expect(parseQuotaFailureText('Codex error: {"type":"error","error":{"type":"usage_limit_reached","resets_in_seconds":1800}}').codex)
+      .toEqual({ code: 'usage_limit_reached', relativeMs: 1_800_000 });
+    const plan = planQuotaFailure({ ...base, provider: 'openai-codex', modelId: 'gpt-5', error: 'Codex error: The usage limit has been reached', details: { kind: 'quota-exhausted', retryable: false } });
+    expect(plan.records).toEqual([expect.objectContaining({ scope: 'account:provider:openai-codex', until: T0 + 300_000, source: 'fixed' })]);
+  });
 
   it('parses the bridge claim exactly and the Codex hints', () => {
     expect(parseQuotaFailureText('Claude quota exceeded — rate limit (seven_day_opus) — resets 10:00:00: x').claim).toBe('seven_day_opus');

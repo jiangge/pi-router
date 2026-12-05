@@ -40,6 +40,8 @@ describe('quota classification (issue #13)', () => {
     for (const text of [
       'You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min.',
       'You have hit your usage limit',
+      // pi-ai's Codex WebSocket transport (L4): `Codex error: ${server message}`.
+      'Codex error: The usage limit has been reached',
       'usage_limit_reached',
       'usage_not_included',
       "You're out of extra usage · resets 6:30pm",

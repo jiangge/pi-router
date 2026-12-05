@@ -98,7 +98,8 @@ export function classifyFailure(error: string): FailureClassification {
   // pi-claude-bridge prefixes subscription-window rejections with this exact phrase.
   if (/(?:^|:\s)Claude quota exceeded\b/.test(text)) return {kind:'quota-exhausted',retryable:false};
   // Codex (pi-ai openai-codex-responses) and Claude Code usage-limit wording.
-  if (/hit your (?:chatgpt )?usage limit|usage_limit_reached|usage_not_included|out of extra usage|hit your (?:weekly|session) limit/i.test(text)) return {kind:'quota-exhausted',retryable:false};
+  // pi-ai's Codex WebSocket transport surfaces the raw server message (`Codex error: The usage limit has been reached`).
+  if (/hit your (?:chatgpt )?usage limit|usage_limit_reached|usage_not_included|out of extra usage|hit your (?:weekly|session) limit|\bthe usage limit has been reached\b/i.test(text)) return {kind:'quota-exhausted',retryable:false};
   if (/insufficient_credits|credit balance.*(?:low|exhausted)|insufficient balance/i.test(text)) return {kind:'credit-exhausted',retryable:false};
 
   if (
