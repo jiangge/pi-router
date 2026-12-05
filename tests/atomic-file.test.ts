@@ -35,4 +35,16 @@ describe('atomic file writes', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('{"created":true}');
     expect(fs.readdirSync(dir)).toEqual(['pi-router.json']);
   });
+
+  it('applies an explicit mode to new and existing files', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-router-atomic-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'quota.json');
+    fs.writeFileSync(file, '{}', { mode: 0o644 });
+    atomicWriteFileSync(file, '{"a":1}', 'utf8', 0o600);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    const fresh = path.join(dir, 'fresh.json');
+    atomicWriteFileSync(fresh, '{}', 'utf8', 0o600);
+    expect(fs.statSync(fresh).mode & 0o777).toBe(0o600);
+  });
 });

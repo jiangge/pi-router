@@ -6,6 +6,8 @@ export function atomicWriteFileSync(
   filePath: string,
   data: string,
   encoding: BufferEncoding = "utf8",
+  /** Explicit permission bits; otherwise an existing file's mode is kept. */
+  mode?: number,
 ): void {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
@@ -19,8 +21,10 @@ export function atomicWriteFileSync(
   }
 
   try {
-    fs.writeFileSync(tempPath, data, { encoding, flag: "wx" });
-    if (existingMode !== undefined) {
+    fs.writeFileSync(tempPath, data, { encoding, flag: "wx", ...(mode !== undefined ? { mode } : {}) });
+    if (mode !== undefined) {
+      fs.chmodSync(tempPath, mode);
+    } else if (existingMode !== undefined) {
       fs.chmodSync(tempPath, existingMode);
     }
     fs.renameSync(tempPath, filePath);

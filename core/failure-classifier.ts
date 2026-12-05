@@ -17,21 +17,46 @@ export type FailureClassification = {
   status?: number;
 };
 
+/**
+ * Retry-After as seconds (pure number, checked before any Date.parse: Node
+ * parses "3600" as the year 3600), an HTTP-date, or `retry-after-ms`.
+ * Returns an absolute timestamp capped at `capMs` from now.
+ */
+export function parseRetryAfter(raw: unknown, rawMs: unknown, now = Date.now(), capMs = 86400000): number | undefined {
+  let retryAt: number | undefined;
+  if (typeof rawMs === 'string' && /^\d+(?:\.\d+)?$/.test(rawMs.trim())) {
+    retryAt = now + Number(rawMs.trim());
+  } else if (typeof raw === 'string' && raw.trim()) {
+    const value = raw.trim();
+    if (/^\d+(?:\.\d+)?$/.test(value)) retryAt = now + Number(value) * 1000;
+    else {
+      const date = Date.parse(value);
+      if (Number.isFinite(date)) retryAt = date;
+    }
+  }
+  if (retryAt === undefined || !Number.isFinite(retryAt) || retryAt <= now) return undefined;
+  return Math.min(retryAt, now + capMs);
+}
+
 /** Only structured provider fields are accepted as reset hints; never infer balances from usage. */
 export function structuredFailure(error: unknown, now = Date.now()): FailureClassification {
   const e = error as any;
-  const base = classifyFailure(typeof error === 'string' ? error : e?.message ?? String(error));
+  const message = typeof error === 'string' ? error : e?.message ?? String(error);
+  const base = classifyFailure(message);
   const status = Number(e?.status ?? e?.statusCode);
-  const raw = e?.headers?.get?.('retry-after') ?? e?.headers?.['retry-after'];
-  const seconds = typeof raw === 'string' && /^\\d+(?:\\.\\d+)?$/.test(raw) ? Number(raw) : undefined;
-  const date = typeof raw === 'string' ? Date.parse(raw) : NaN;
-  const retryAt = seconds !== undefined ? now + seconds * 1000 : date;
+  const header = (name: string) => e?.headers?.get?.(name) ?? e?.headers?.[name];
+  let retryAt = parseRetryAfter(header('retry-after'), header('retry-after-ms'), now);
   const code = e?.code ?? e?.error?.code;
+  const quotaCode = code === 'insufficient_quota' || code === 'usage_limit_reached' || code === 'usage_not_included';
+  const kind = quotaCode ? 'quota-exhausted' : base.kind;
+  // Codex words its reset as a relative hint; absolute clock text ("resets 10:00:00") is never parsed.
+  const relative = kind === 'quota-exhausted' ? /Try again in ~(\d+(?:\.\d+)?) min/i.exec(message)?.[1] : undefined;
+  if (retryAt === undefined && relative !== undefined) retryAt = Math.min(now + Number(relative) * 60000, now + 86400000);
   return { ...base,
-    ...(code === 'insufficient_quota' ? { kind: 'quota-exhausted' as const, retryable: false } : {}),
+    ...(quotaCode ? { kind: 'quota-exhausted' as const, retryable: false } : {}),
     ...(code === 'insufficient_credits' ? { kind: 'credit-exhausted' as const, retryable: false } : {}),
     ...(Number.isInteger(status) && status >= 100 && status <= 599 ? {status} : {}),
-    ...(Number.isFinite(retryAt) && retryAt > now ? {retryAt: Math.min(retryAt,now + 86400000)} : {}),
+    ...(retryAt !== undefined && retryAt > now ? {retryAt} : {}),
   };
 }
 
@@ -70,6 +95,10 @@ export function classifyFailure(error: string): FailureClassification {
   }
 
   if (/insufficient_quota|quota exhausted|usage limit reached/i.test(text)) return {kind:'quota-exhausted',retryable:false};
+  // pi-claude-bridge prefixes subscription-window rejections with this exact phrase.
+  if (/(?:^|:\s)Claude quota exceeded\b/.test(text)) return {kind:'quota-exhausted',retryable:false};
+  // Codex (pi-ai openai-codex-responses) and Claude Code usage-limit wording.
+  if (/hit your (?:chatgpt )?usage limit|usage_limit_reached|usage_not_included|out of extra usage|hit your (?:weekly|session) limit/i.test(text)) return {kind:'quota-exhausted',retryable:false};
   if (/insufficient_credits|credit balance.*(?:low|exhausted)|insufficient balance/i.test(text)) return {kind:'credit-exhausted',retryable:false};
 
   if (
