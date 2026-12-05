@@ -2904,16 +2904,31 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
 }
 
 /**
- * Configured routes (alias@routeKey) that a quota scope blocks. Uses the route entry's
- * `channel` as the provider (as probeChannel does); for every normal config the
- * channel is the upstream model's provider, so this matches the scopes routing derives.
+ * The provider/id quota scopes are derived from for a configured route entry: the
+ * upstream model routing resolves (`route.model.provider` / `.id`), so probes and
+ * diagnostics use the same key as routing (L2). Falls back to the entry's channel
+ * and configured upstream id only when no model resolves (or resolution throws).
  */
+function resolveQuotaModelForEntry(modelConfig: RouterModelConfig, routeEntry: RouterRouteEntry): Pick<PiModel, "provider" | "id"> & { routeKey: string } {
+  const fallback = { provider: routeEntry.channel, id: routeEntry.upstreamModelId, routeKey: routeEntry.routeKey };
+  return quotaFailOpen("route model lookup", fallback, () => {
+    const route = resolveConfiguredRouteByEntry(modelConfig, routeEntry, getCachedModelMap(getRouterState().currentModelRegistry));
+    return route?.model ? { provider: route.model.provider, id: route.model.id, routeKey: route.routeKey } : fallback;
+  });
+}
+
+/** Configured routes (alias@routeKey) that a quota scope blocks, keyed as routing keys them (L2). */
 function routesInQuotaScope(config: RouterConfig, scope: string): Array<{ modelId: string; routeKey: string }> {
+  return routesInQuotaScopes(config, [scope]);
+}
+
+function routesInQuotaScopes(config: RouterConfig, scopes: string[]): Array<{ modelId: string; routeKey: string }> {
   const settings = getQuotaSettings(config);
   const routes: Array<{ modelId: string; routeKey: string }> = [];
   for (const model of config.models || []) {
     for (const entry of getModelRouteEntries(model)) {
-      if (applicableScopes(entry.channel, entry.upstreamModelId, settings).includes(scope)) routes.push({ modelId: model.id, routeKey: entry.routeKey });
+      const upstream = resolveQuotaModelForEntry(model, entry);
+      if (applicableScopes(upstream.provider, upstream.id, settings).some(s => scopes.includes(s))) routes.push({ modelId: model.id, routeKey: upstream.routeKey });
     }
   }
   return routes;
@@ -3460,7 +3475,10 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
     lines.push(`  Health status reset: ${result.healthReset}`);
     lines.push(`  Circuit breakers reset: ${result.circuitsReset}`);
     lines.push(`  Failure history cleared: ${result.failuresCleared} entries`);
-    lines.push(`  Quota cooldowns cleared: ${result.quotaCleared}`);
+    lines.push(`  Quota cooldowns cleared: ${result.quotaCleared}${result.quotaScopesCleared.length ? ` (${result.quotaScopesCleared.join(", ")})` : ""}`);
+    if (result.quotaScopesCleared.length && result.scope !== "all") {
+      lines.push(`  note: quota scopes are shared; they are lifted for every alias on them and in every pi process`);
+    }
     if (target && target !== "all" && target !== "auto" && !(config.models || []).some(m => m.id === target)) {
       lines.push(`  note: "${target}" is not a configured model id. Configured: ${(config.models || []).map(m => m.id).join(", ") || "(none)"}`);
     }
@@ -4591,11 +4609,12 @@ function resetRoutingPointer(
   circuitsReset: number;
   failuresCleared: number;
   quotaCleared: number;
+  quotaScopesCleared: string[];
 } {
   const scope = target && target !== "all" ? target : "all";
   if (config.groups?.some(g => g.id === scope)) {
     getRouterState().affinity.delete(`group:${scope}`);
-    return { scope, stickyCleared: [], activeChannelsCleared: 0, cooldownsCleared: 0, healthReset: 0, circuitsReset: 0, failuresCleared: 0, quotaCleared: 0 };
+    return { scope, stickyCleared: [], activeChannelsCleared: 0, cooldownsCleared: 0, healthReset: 0, circuitsReset: 0, failuresCleared: 0, quotaCleared: 0, quotaScopesCleared: [] };
   }
   const models = config.models || [];
   const targetModelIds =
@@ -4655,22 +4674,39 @@ function resetRoutingPointer(
   }
 
   // A full reset also clears provider quota cooldowns (persisted tombstones, every process sees them).
+  // `/router reset <model>` clears the quota scopes that block that model's routes (L5), so the
+  // reset really sends the next request to chain index 0. Those scopes are account/family/model
+  // wide, so they lift for every alias on them and in every process, exactly like
+  // `/router quota clear <scope>`. `/router reset auto` leaves quota scopes alone.
   let quotaCleared = 0;
-  if (scope === "all") {
+  let quotaScopesCleared: string[] = [];
+  const targetModel = scope !== "all" && scope !== "auto" ? models.find(m => m.id === scope) : undefined;
+  if (scope === "all" || targetModel) {
     const runtime = quotaFailOpen("runtime lookup", undefined, () => getQuotaRuntime(config));
     if (runtime) {
-      quotaCleared = quotaFailOpen("reset", 0, () => {
-        const count = runtime.store.entries().length;
-        if (count > 0) runtime.store.tombstone("all");
-        return count;
+      quotaScopesCleared = quotaFailOpen("reset", [] as string[], () => {
+        const present = runtime.store.entries().map(entry => entry.scope);
+        if (!present.length) return [];
+        let scopes = present;
+        if (targetModel) {
+          const blocking = new Set<string>();
+          for (const entry of getModelRouteEntries(targetModel)) {
+            const upstream = resolveQuotaModelForEntry(targetModel, entry);
+            for (const s of applicableScopes(upstream.provider, upstream.id, runtime.settings)) blocking.add(s);
+          }
+          scopes = present.filter(s => blocking.has(s));
+        }
+        if (scopes.length > 0) runtime.store.tombstone(scope === "all" ? "all" : scopes);
+        return scopes;
       });
+      quotaCleared = quotaScopesCleared.length;
     }
   }
 
   getRouterState().affinity.clear();
   debugLog(`[pi-router] Pointer reset (scope=${scope}): sticky=${stickyCleared.join(",") || "none"}, cooldowns=${cooldownsCleared}, health=${healthReset}, circuits=${circuitsReset}, failures=${failuresCleared}, quota=${quotaCleared}`);
 
-  return { scope, stickyCleared, activeChannelsCleared, cooldownsCleared, healthReset, circuitsReset, failuresCleared, quotaCleared };
+  return { scope, stickyCleared, activeChannelsCleared, cooldownsCleared, healthReset, circuitsReset, failuresCleared, quotaCleared, quotaScopesCleared };
 }
 
 
@@ -6844,9 +6880,9 @@ async function probeChannel(
   
   // Never spend a probe (or Extra Usage) on a quota-blocked account. Checked
   // before canAttemptChannel, which can take the half-open slot. Probes never
-  // acquire or resolve a quota lease. The route entry's channel stands in for
-  // the upstream provider here; they are identical for every normal config.
-  const quotaBlock = getRouteQuotaBlock(config, { provider: channel, id: routeEntry.upstreamModelId });
+  // acquire or resolve a quota lease. Looked up by the resolved upstream model's
+  // provider and id, the same key routing uses (L2).
+  const quotaBlock = getRouteQuotaBlock(config, resolveQuotaModelForEntry(modelConfig, routeEntry));
   if (quotaBlock) {
     debugLog(`[pi-router] Skipping probe for ${key} (quota scope ${quotaBlock.scope}${quotaBlock.kind === 'probe' ? ', probe in progress' : ''})`);
     return;

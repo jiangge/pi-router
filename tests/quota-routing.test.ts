@@ -864,15 +864,81 @@ describe('diagnostics, commands and probes', () => {
     expect(other.scopeState(ACCOUNT).state).toBe('absent');
   });
 
-  it('/router reset <model> drops that alias pin and its displacement but keeps the quota', async () => {
+  it('/router reset <model> drops that alias pin, its displacement and the quota scopes blocking it (L5)', async () => {
     behavior = claudeRejects();
     const config = baseConfig();
     await request(config, 'expert');
     expect(state.pinDisplacedBy.get('expert')).toBe(ACCOUNT);
-    __testRunWithRouterState(state, () => resetRoutingPointer(config, 'expert'));
+    // Unrelated scopes (another account, another model) are left alone.
+    store().record({ scope: 'account:provider:claude-bridge-2', until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    store().record({ scope: 'model:openai-codex#gpt-5-mini', until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    const result = __testRunWithRouterState(state, () => resetRoutingPointer(config, 'expert'));
     expect(state.pinDisplacedBy.has('expert')).toBe(false);
     expect(state.activeChannels.has('expert')).toBe(false);
+    expect(result).toMatchObject({ quotaCleared: 1, quotaScopesCleared: [ACCOUNT] });
+    expect(store().scopeState(ACCOUNT).state).toBe('absent');
+    expect(store().scopeState('account:provider:claude-bridge-2').state).toBe('active');
+    expect(store().scopeState('model:openai-codex#gpt-5-mini').state).toBe('active');
+    // The next request really starts at chain index 0.
+    behavior = allSucceed; calls = [];
+    await request(config, 'expert');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+
+    // `/router reset <model>` output names the cleared scopes; `reset auto` leaves quota alone.
+    vi.setSystemTime(T0 + 1_000); // a rejection observed after the tombstone
+    behavior = claudeRejects();
+    await request(config, 'heavy');
+    expect(__testRunWithRouterState(state, () => resetRoutingPointer(config, 'auto')).quotaCleared).toBe(0);
     expect(store().scopeState(ACCOUNT).state).toBe('active');
+    __testSetPiConfigDir(dir);
+    fs.writeFileSync(path.join(dir, 'pi-router.json'), JSON.stringify(config));
+    const c = ctx();
+    await __testRunWithRouterState(state, () => routerHandler('reset normal', c));
+    expect(c.notes[0]).toContain(`Quota cooldowns cleared: 1 (${ACCOUNT})`);
+    expect(c.notes[0]).toContain('quota scopes are shared');
+    expect(store().scopeState(ACCOUNT).state).toBe('absent');
+  });
+
+  it('/router reset <model> with quota disabled or no matching scope clears nothing', async () => {
+    store().record({ scope: 'account:provider:claude-bridge-2', until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    expect(__testRunWithRouterState(state, () => resetRoutingPointer(baseConfig(), 'expert')).quotaScopesCleared).toEqual([]);
+    store().record({ scope: ACCOUNT, until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    expect(__testRunWithRouterState(state, () => resetRoutingPointer(baseConfig({ quota: { enabled: false } }), 'expert')).quotaCleared).toBe(0);
+    expect(store().scopeState(ACCOUNT).state).toBe('active');
+  });
+
+  it('health probes look up quota by the resolved upstream model, as routing does (L2)', async () => {
+    const allModels = [leaf(OPUS, 'claude-bridge'), leaf('gpt-5', 'openai-codex')];
+    __testRunWithRouterState(state, () => __testSetCurrentModelRegistry({
+      getAvailable: () => allModels,
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'k' }),
+      getProvider: (provider: string) => ({
+        streamSimple: (model: any, _context: any, options: any) => {
+          calls.push(`${provider}/${model.id}`);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => { void behavior({ provider, model, options, stream }); });
+          return stream;
+        },
+      }),
+    }));
+    // No modelByChannel: the entry's configured upstream id is the alias id ("opus"); routing
+    // resolves it through `aliases` to the real upstream model claude-opus-5-5.
+    const modelConfig = { id: 'opus', aliases: [OPUS], channels: ['claude-bridge'] };
+    const config = baseConfig({ models: [modelConfig], quota: { providers: { 'claude-bridge': { scope: 'model' } } } });
+    const entry = { modelId: 'opus', channel: 'claude-bridge', upstreamModelId: 'opus', routeKey: 'claude-bridge', label: 'claude-bridge', explicitModel: false };
+    store().record({ scope: `model:claude-bridge#${OPUS}`, until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    await __testRunWithRouterState(state, () => probeChannel('opus@claude-bridge', modelConfig as any, entry as any, config));
+    expect(calls).toEqual([]);
+    // `/router quota` "blocks:" uses the same key.
+    __testSetPiConfigDir(dir);
+    fs.writeFileSync(path.join(dir, 'pi-router.json'), JSON.stringify(config));
+    const c = ctx();
+    await __testRunWithRouterState(state, () => routerHandler('quota', c));
+    expect(c.notes[0]).toMatch(/blocks: opus@claude-bridge/);
+    // Positive control: once lifted, the probe reaches the provider.
+    store().tombstone('all');
+    await __testRunWithRouterState(state, () => probeChannel('opus@claude-bridge', modelConfig as any, entry as any, config));
+    expect(calls).toEqual([`claude-bridge/${OPUS}`]);
   });
 
   it('health probes skip quota-blocked routes before touching the circuit (L-7, L3-5)', async () => {
