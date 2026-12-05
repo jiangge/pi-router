@@ -334,14 +334,22 @@ describe('replay queue is bounded and coalesced (R-L2)', () => {
     const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5, log: (m: string) => logs.push(m) });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(a.lockPath, 'busy');
-    a.record(rec('short', T0 + 1_000));
-    for (let i = 0; i < MAX_PENDING_OPS + 50; i++) a.record(rec(`scope-${i}`, T0 + H));
+    const scopes = () => (a as any).pending.map((op: any) => op.scope);
+    for (let i = 0; i < 10; i++) a.record(rec(`short-${i}`, T0 + 1_000));
+    for (let i = 0; i < MAX_PENDING_OPS - 10; i++) a.record(rec(`long-${i}`, T0 + H));
     expect(a.pendingOps).toBe(MAX_PENDING_OPS);
-    expect(logs.filter(m => m.includes('replay queue full'))).toHaveLength(1);
+    // Once the short records have expired, they are dropped before any live op.
     clock = T0 + 2_000;
-    a.record(rec('fresh', T0 + H)); // the expired 'short' record (if still queued) goes before live ones
-    expect(a.pendingOps).toBeLessThanOrEqual(MAX_PENDING_OPS);
-    expect((a as any).pending.at(-1).scope).toBe('fresh');
+    a.record(rec('fresh', T0 + H));
+    expect(a.pendingOps).toBe(MAX_PENDING_OPS - 9);
+    expect(scopes().filter((scope: string) => scope.startsWith('short-'))).toEqual([]);
+    expect(scopes()[0]).toBe('long-0');
+    // With nothing expired, the oldest op goes.
+    for (let i = 0; i < 20; i++) a.record(rec(`more-${i}`, T0 + H));
+    expect(a.pendingOps).toBe(MAX_PENDING_OPS);
+    expect(scopes()[0]).toBe('long-11');
+    expect(scopes().at(-1)).toBe('more-19');
+    expect(logs.filter(m => m.includes('replay queue full'))).toHaveLength(1);
   });
 });
 
