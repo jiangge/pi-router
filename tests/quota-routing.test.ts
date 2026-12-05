@@ -330,6 +330,85 @@ describe('account-scoped quota cooldowns', () => {
     expect(state.cooldowns.get('fast@openai-codex#gpt-5')).toBe(T0 + 300_000);
   });
 
+  for (const enabled of [true, false]) {
+    it(`a 429 the SDK retried successfully leaves no Retry-After cooldown on a later network failure (M1, quota ${enabled ? 'enabled' : 'disabled'})`, async () => {
+      behavior = async ({ provider, model, options, stream }) => {
+        if (provider === 'claude-bridge' && model.id === OPUS) {
+          await options.onResponse?.({ status: 429, headers: { 'retry-after': '600' } }, model);
+          await options.onResponse?.({ status: 200, headers: {} }, model);
+          failWith(stream, model, 'Connection error.');
+        } else succeed(stream, model);
+      };
+      const config = baseConfig({ failoverBudget: { respectRetryAfter: true }, ...(enabled ? {} : { quota: { enabled: false } }) });
+      const events = await request(config, 'expert');
+      expect(lastText(events)).toBe('ok');
+      expect(store().entries()).toEqual([]);
+      expect(state.cooldowns.get('expert@claude-bridge#claude-opus-5-5')).toBe(T0 + 5_000);
+      const failure = state.lastFailures.get('expert')![0];
+      expect(failure.classification.kind).toBe('network');
+      expect(failure.classification.retryAt).toBeUndefined();
+    });
+  }
+
+  it('quota disabled: quota-class failures count toward the circuit breaker and health exactly as on master (L1)', async () => {
+    const config = baseConfig({ quota: { enabled: false } });
+    const ROUTE = 'expert@claude-bridge#claude-opus-5-5';
+    for (const fail of [
+      claudeRejects(),
+      ({ provider, model, stream }: any) => provider === 'claude-bridge' ? failWith(stream, model, 'You have hit your ChatGPT usage limit (plus plan). Try again in ~2 min.') : succeed(stream, model),
+      ({ provider, model, stream }: any) => provider === 'claude-bridge' ? failWith(stream, model, '429 insufficient_quota: You exceeded your current quota') : succeed(stream, model),
+    ] as Behavior[]) {
+      state.circuitBreaker.circuits.clear(); state.healthChecker.status.clear(); state.cooldowns.clear(); state.activeChannels.clear();
+      behavior = fail;
+      await request(config, 'expert');
+      expect(store().entries()).toEqual([]);
+      expect(state.circuitBreaker.circuits.get(ROUTE)?.failureCount).toBe(1);
+      expect(state.healthChecker.status.get(ROUTE)).toMatchObject({ healthy: false, consecutiveFailures: 1 });
+    }
+  });
+
+  it('OpenAI insufficient_quota without a reset counts toward the circuit and keeps the alias cooldown, quota enabled (L1)', async () => {
+    const ROUTE = 'expert@claude-bridge#claude-opus-5-5';
+    behavior = ({ provider, model, stream }) => provider === 'claude-bridge' ? failWith(stream, model, '429 insufficient_quota: You exceeded your current quota') : succeed(stream, model);
+    const config = baseConfig();
+    await request(config, 'expert');
+    expect(store().entries()).toEqual([]);
+    expect(state.circuitBreaker.circuits.get(ROUTE)?.failureCount).toBe(1);
+    expect(state.healthChecker.status.get(ROUTE)).toMatchObject({ healthy: false });
+    expect(state.cooldowns.get(ROUTE)).toBe(T0 + 300_000);
+    expect(state.lastFailures.get('expert')![0].classification).toMatchObject({ kind: 'quota-exhausted', retryable: false });
+    expect(state.lastFailures.get('expert')![0].quotaScope).toBeUndefined();
+  });
+
+  it('the caller onResponse keeps `this` and receives every argument (L4)', async () => {
+    const seen: any[] = [];
+    const callerOptions: any = { onResponse: function (this: any, ...args: any[]) { seen.push({ self: this, args }); return 'ret'; } };
+    let returned: any;
+    behavior = async ({ model, options, stream }) => {
+      returned = await options.onResponse({ status: 200, headers: {} }, model, 'future-arg');
+      succeed(stream, model);
+    };
+    await request(baseConfig(), 'expert', userCtx(), callerOptions);
+    expect(returned).toBe('ret');
+    expect(seen).toHaveLength(1);
+    expect(seen[0].args).toEqual([{ status: 200, headers: {} }, expect.objectContaining({ id: OPUS }), 'future-arg']);
+    // pi-ai calls it as `options.onResponse(...)`: `this` is the options object the provider received.
+    expect(seen[0].self).toBeTypeOf('object');
+    expect(seen[0].self.onResponse).toBeTypeOf('function');
+    expect(seen[0].self.signal).toBeDefined();
+  });
+
+  it('a throwing quota settings lookup in forwardToProvider fails open (L3)', async () => {
+    const config = baseConfig();
+    let reads = 0;
+    // Throws on every read except the router's own (fail-open) lookups have already returned disabled.
+    Object.defineProperty(config, 'quota', { get() { reads++; throw new Error('simulated quota settings failure'); }, enumerable: false });
+    const events = await request(config, 'expert');
+    expect(lastText(events)).toBe('ok');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+    expect(reads).toBeGreaterThan(0);
+  });
+
   it('quota disabled records no quota scopes and keeps alias cooldowns (classifier and Retry-After fixes still apply)', async () => {
     behavior = claudeRejects();
     const config = baseConfig({ quota: { enabled: false } });

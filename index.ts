@@ -5838,8 +5838,11 @@ function forwardToProvider(
   // never resolve router state itself.
   const quotaStash = createQuotaStash();
   quotaStashes.set(eventStream, quotaStash);
-  const quotaSettings = getQuotaSettings(config ?? getRouterState().currentRouterConfig);
-  const quotaStore = getQuotaRuntime(config ?? getRouterState().currentRouterConfig)?.store;
+  // L3: fail open like every other quota entry point; a throw here must never break a forward.
+  const quotaSettings = quotaFailOpen("settings lookup", resolveQuotaSettings({ enabled: false }).settings,
+    () => getQuotaSettings(config ?? getRouterState().currentRouterConfig));
+  const quotaStore = quotaFailOpen("runtime lookup", undefined,
+    () => getQuotaRuntime(config ?? getRouterState().currentRouterConfig)?.store);
 
   (async () => {
     try {
@@ -5872,7 +5875,10 @@ function forwardToProvider(
       const originalOnResponse = providerOptions.onResponse;
       const quotaProvider = upstreamAuth.model.provider;
       const quotaModelId = upstreamAuth.model.id;
-      providerOptions.onResponse = (response, responseModel) => {
+      // L4: a plain function so the caller's callback keeps its `this` (the options object pi-ai
+      // calls it on) and receives every argument, including any a future pi-ai adds.
+      providerOptions.onResponse = function (this: unknown, ...args: Parameters<NonNullable<typeof originalOnResponse>>) {
+        const [response] = args;
         observeQuotaResponse(quotaStash, response, {
           store: quotaStore,
           settings: quotaSettings,
@@ -5880,8 +5886,8 @@ function forwardToProvider(
           modelId: quotaModelId,
           log: message => debugLog(`[pi-router] ${message}`),
         });
-        return originalOnResponse?.(response, responseModel);
-      };
+        return originalOnResponse?.apply(this, args);
+      } as typeof providerOptions.onResponse;
       debugLog(`[pi-router] Forwarding to ${model.provider} streamSimple`);
 
       const upstreamStream = streamThroughProvider(
