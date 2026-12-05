@@ -316,7 +316,7 @@ describe('account-scoped quota cooldowns', () => {
     expect(state.cooldowns.get('fast@openai-codex#gpt-5')).toBe(T0 + 300_000);
   });
 
-  it('quota disabled keeps today\'s behaviour', async () => {
+  it('quota disabled records no quota scopes and keeps alias cooldowns (classifier and Retry-After fixes still apply)', async () => {
     behavior = claudeRejects();
     const config = baseConfig({ quota: { enabled: false } });
     await request(config, 'expert');
@@ -516,6 +516,8 @@ describe('expiry probe (single flight)', () => {
     };
     const pending = request(config, 'expert', userCtx(), { signal: controller.signal });
     await vi.waitFor(() => expect(calls).toContain('claude-bridge/claude-opus-5-5'));
+    // L3: the lease was really taken, so the final check below proves it was released.
+    expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: true });
     controller.abort();
     const events = await pending;
     expect(events.at(-1).reason).toBe('aborted');
@@ -525,8 +527,14 @@ describe('expiry probe (single flight)', () => {
   it('a network-error probe releases the lease without re-blocking', async () => {
     const config = baseConfig({ sticky: false });
     __testRunWithRouterState(state, expired);
-    behavior = ({ provider, model, stream }) => provider === 'claude-bridge' ? failWith(stream, model, 'ECONNREFUSED') : succeed(stream, model);
+    let midFlight: any;
+    behavior = ({ provider, model, stream }) => {
+      if (provider !== 'claude-bridge') return succeed(stream, model);
+      midFlight = store().scopeState(ACCOUNT);
+      failWith(stream, model, 'ECONNREFUSED');
+    };
     await request(config, 'expert');
+    expect(midFlight).toMatchObject({ state: 'expired', probing: true });
     expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
   });
 
@@ -576,19 +584,26 @@ describe('expiry probe (single flight)', () => {
     __testRunWithRouterState(state, expired);
     const config = baseConfig();
     const route = (model: any) => ({ canonicalId: 'expert', upstreamId: OPUS, channel: 'claude-bridge', routeKey: 'claude-bridge#claude-opus-5-5', routeLabel: 'claude-bridge', routeEntry: {} as any, model });
+    let atAdmission: any;
     await expect(__testRunWithRouterState(state, () => __testExecuteRouteAttempt({
       stateModelId: 'expert', route: route(modelMap().get(`${OPUS}@claude-bridge`)), modelConfig: config.models[0], context: userCtx(), options: undefined,
       config, outputStream: createAssistantMessageEventStream(), virtualModelId: 'expert',
-      onAdmitted: () => { throw new Error('admitted hook failed'); },
+      onAdmitted: () => { atAdmission = store().scopeState(ACCOUNT); throw new Error('admitted hook failed'); },
     } as any))).rejects.toThrow(/admitted hook failed/);
+    expect(atAdmission).toMatchObject({ state: 'expired', probing: true });
     expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
 
+    const s = store();
+    const acquired: any[] = [];
+    const tryAcquire = s.tryAcquire.bind(s);
+    (s as any).tryAcquire = (...args: Parameters<typeof s.tryAcquire>) => { const r = tryAcquire(...args); acquired.push(r); return r; };
     const exploding = { ...leaf(OPUS, 'claude-bridge'), get baseUrl(): string { throw new Error('bad model'); } };
     const result = await __testRunWithRouterState(state, () => __testExecuteRouteAttempt({
       stateModelId: 'expert', route: route(exploding), modelConfig: config.models[0], context: userCtx(), options: undefined,
       config, outputStream: createAssistantMessageEventStream(), virtualModelId: 'expert',
     } as any));
     expect(result).toMatchObject({ status: 'failed' });
+    expect(acquired).toEqual([expect.objectContaining({ ok: true, leased: [ACCOUNT] })]);
     expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
   });
 });
@@ -739,16 +754,46 @@ describe('diagnostics, commands and probes', () => {
   });
 
   it('health probes skip quota-blocked routes before touching the circuit (L-7, L3-5)', async () => {
-    store().record({ scope: ACCOUNT, until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    const ROUTE = 'expert@claude-bridge#claude-opus-5-5';
+    const allModels = [leaf(OPUS, 'claude-bridge'), leaf(SONNET, 'claude-bridge'), leaf('gpt-5', 'openai-codex')];
+    __testRunWithRouterState(state, () => __testSetCurrentModelRegistry({
+      getAvailable: () => allModels,
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'k' }),
+      getProvider: (provider: string) => ({
+        streamSimple: (model: any, _context: any, options: any) => {
+          calls.push(`${provider}/${model.id}`);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => { void behavior({ provider, model, options, stream }); });
+          return stream;
+        },
+      }),
+    }));
     const config = baseConfig();
     const entry = { modelId: 'expert', channel: 'claude-bridge', upstreamModelId: OPUS, routeKey: 'claude-bridge#claude-opus-5-5', label: 'claude-bridge', explicitModel: true };
-    await __testRunWithRouterState(state, () => probeChannel('expert@claude-bridge', config.models[0], entry, config));
+    const probe = () => __testRunWithRouterState(state, () => probeChannel('expert@claude-bridge', config.models[0], entry, config));
+
+    // M2 positive control: with no quota entry the probe really reaches the provider and closes the circuit.
+    state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 } as any);
+    await probe();
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+    expect(state.circuitBreaker.circuits.get(ROUTE)?.state).toBe('closed');
+
+    // Active scope: skipped before canAttempt, so an open circuit stays open (no half-open slot taken).
+    calls = [];
+    const openCircuit = { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 };
+    state.circuitBreaker.circuits.set(ROUTE, { ...openCircuit } as any);
+    store().record({ scope: ACCOUNT, until: T0 + H, reason: 'test', source: 'fixed', observedAt: T0, capMs: DAY });
+    await probe();
     expect(calls).toEqual([]);
+    expect(state.circuitBreaker.circuits.get(ROUTE)).toEqual(openCircuit);
+
+    // Expired scope with someone else's live lease: also skipped, the lease is untouched.
     vi.setSystemTime(T0 + 2 * H);
-    store().tryAcquire([ACCOUNT], 'live-probe', 60_000);
-    await __testRunWithRouterState(state, () => probeChannel('expert@claude-bridge', config.models[0], entry, config));
+    expect(store().tryAcquire([ACCOUNT], 'live-probe', 60_000).ok).toBe(true);
+    await probe();
     expect(calls).toEqual([]);
-    expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: true });
+    expect(state.circuitBreaker.circuits.get(ROUTE)).toEqual(openCircuit);
+    expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: true, entry: { probeOwner: 'live-probe' } });
   });
 });
 
