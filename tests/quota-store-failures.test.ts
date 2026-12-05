@@ -1,6 +1,6 @@
 /**
  * Quota store failure handling (issue #13 review: H1, M1, L6, L7, L8, L11;
- * re-review: R-M1 broken store vs contention, R-L2 bounded queue).
+ * re-review: R-M1 broken store vs contention, R-L2 bounded queue, R-L3 gaps).
  * A quota-store I/O problem must never throw out of the store, and the lock
  * loop must always honour its deadline.
  */
@@ -14,6 +14,9 @@ const fsFail = vi.hoisted(() => ({
   code: null as string | null, target: '', fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
   /** Makes openSync of the lock file fail with this code (EACCES/EROFS/ENOSPC: an unwritable store, R-M1). */
   lockOpenCode: null as string | null, lockPath: '', lockOpens: 0,
+  /** Replaces statSync of the quota file with fixed stats (FAT/exFAT: ino 0, coarse mtime; R-L3). */
+  fakeStat: null as null | { ino: number; mtimeMs: number; ctimeMs: number; size: number },
+  reads: 0,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const real: any = await importOriginal();
@@ -31,8 +34,13 @@ vi.mock('node:fs', async (importOriginal) => {
     }
     return real.openSync(p, ...rest);
   };
+  const readFileSync = (p: any, ...rest: any[]) => {
+    if (String(p) === fsFail.target) fsFail.reads++;
+    return real.readFileSync(p, ...rest);
+  };
   const statSync = (p: any, opts?: any) => {
     fsFail.statCalls++;
+    if (fsFail.fakeStat && String(p) === fsFail.target) return { ...fsFail.fakeStat };
     try {
       return real.statSync(p, opts);
     } catch (error) {
@@ -40,7 +48,7 @@ vi.mock('node:fs', async (importOriginal) => {
       throw error;
     }
   };
-  const mocked = { ...real, renameSync, statSync, openSync };
+  const mocked = { ...real, renameSync, statSync, openSync, readFileSync };
   return { ...mocked, default: mocked };
 });
 
@@ -64,12 +72,13 @@ beforeEach(() => {
   clock = T0;
   Object.assign(fsFail, {
     code: null, target: file, fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
-    lockOpenCode: null, lockPath: `${file}.lock`, lockOpens: 0,
+    lockOpenCode: null, lockPath: `${file}.lock`, lockOpens: 0, fakeStat: null, reads: 0,
   });
 });
 afterEach(() => {
   fsFail.code = null;
   fsFail.lockOpenCode = null;
+  fsFail.fakeStat = null;
   try { fs.chmodSync(path.join(dir, 'pi-router'), 0o700); } catch { /* not created */ }
   __resetQuotaStoresForTest();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -268,6 +277,22 @@ describe('a persistently unwritable store never blocks an expired scope forever 
   });
 });
 
+describe('acquire inside the backoff window after contention (deviation 2, R-L3)', () => {
+  it('reports a lost probe without touching the lock', () => {
+    const a = newStore({ lockTimeoutMs: 20, flushBackoffMs: 60_000 });
+    a.record(rec('s', T0 + H));
+    clock = T0 + 2 * H;
+    fs.writeFileSync(a.lockPath, 'busy');
+    expect(a.tryAcquire(['s'], 'first', 60_000)).toMatchObject({ ok: false, reason: 'quota-probe' });
+    // The holder is gone, but the store is still backing off: no lock attempt, still a lost probe.
+    fs.unlinkSync(a.lockPath);
+    fsFail.lockOpens = 0;
+    expect(a.tryAcquire(['s'], 'second', 60_000)).toMatchObject({ ok: false, reason: 'quota-probe' });
+    expect(fsFail.lockOpens).toBe(0);
+    expect(fs.existsSync(a.lockPath)).toBe(false);
+  });
+});
+
 describe('replay queue is bounded and coalesced (R-L2)', () => {
   it('identical records and releases collapse; a record per scope keeps the longest', () => {
     const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5 });
@@ -317,6 +342,63 @@ describe('replay queue is bounded and coalesced (R-L2)', () => {
     a.record(rec('fresh', T0 + H)); // the expired 'short' record (if still queued) goes before live ones
     expect(a.pendingOps).toBeLessThanOrEqual(MAX_PENDING_OPS);
     expect((a as any).pending.at(-1).scope).toBe('fresh');
+  });
+});
+
+describe('reload keeps queued ops visible (R-L3)', () => {
+  it('a foreign write while an op is queued: the reload re-applies the queued op', () => {
+    const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5 });
+    const b = newStore();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    a.record(rec('account:a', T0 + H));
+    expect(a.pendingOps).toBe(1);
+    fs.unlinkSync(a.lockPath);
+    b.record(rec('account:b', T0 + H));
+    a.refresh(); // reloads the foreign write (signature changed); still backing off, so no flush
+    expect(a.pendingOps).toBe(1);
+    expect(a.scopeState('account:b').state).toBe('active');
+    expect(a.scopeState('account:a').state).toBe('active');
+    expect(b.scopeState('account:a').state).toBe('absent');
+  });
+
+  it('a queued local lease survives a reload too (R-M1)', () => {
+    const a = newStore({ flushBackoffMs: 60_000 });
+    const b = newStore();
+    a.record(rec('s', T0 + H));
+    clock = T0 + 2 * H;
+    fsFail.lockOpenCode = 'EACCES';
+    expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+    fsFail.lockOpenCode = null;
+    b.record(rec('t', T0 + 3 * H));
+    expect(a.scopeState('s')).toMatchObject({ state: 'expired', probing: true });
+    expect(a.scopeState('t').state).toBe('active');
+  });
+});
+
+describe('filesystems without inode numbers (L6, R-L3)', () => {
+  it('ino 0 is never cached: a same-size rewrite with identical times is still picked up', () => {
+    const a = newStore();
+    const b = newStore();
+    a.record(rec('aaaa', T0 + H));
+    const size = fs.statSync(file).size;
+    fsFail.fakeStat = { ino: 0, mtimeMs: 1, ctimeMs: 1, size };
+    expect(a.scopeState('aaaa').state).toBe('active');
+    // Another process replaces the entry with one of the same length (same size, same fake times).
+    const raw = fs.readFileSync(file, 'utf8').replaceAll('aaaa', 'bbbb');
+    fs.writeFileSync(file, raw);
+    expect(raw.length).toBe(size);
+    fsFail.reads = 0;
+    expect(a.scopeState('bbbb').state).toBe('active');
+    expect(a.scopeState('aaaa').state).toBe('absent');
+    expect(fsFail.reads).toBeGreaterThan(0);
+    // With a real inode the same fake times and size are cached (one read, then none).
+    fsFail.fakeStat = { ino: 42, mtimeMs: 1, ctimeMs: 1, size };
+    b.refresh();
+    fsFail.reads = 0;
+    b.refresh();
+    b.refresh();
+    expect(fsFail.reads).toBe(0);
   });
 });
 
