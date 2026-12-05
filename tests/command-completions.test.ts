@@ -55,6 +55,9 @@ describe('/router argument completion', () => {
     ['reset a', 'all', 'reset all'],
     ['reset a', 'auto', 'reset auto'],
     ['reset test', 'test-model', 'reset test-model'],
+    ['quo', 'quota', 'quota'],
+    ['quota ', 'clear', 'quota clear'],
+    ['quota clear a', 'all', 'quota clear all'],
   ])('completes "%s" to "%s" without dropping parent arguments', async (input, label, expected) => {
     const line = `/router ${input}`;
     const suggestions = await autocomplete.getSuggestions([line], 0, line.length, {});

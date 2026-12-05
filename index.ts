@@ -51,6 +51,20 @@ import {
 } from "./core/route-executor.js";
 import { getFailureCooldownMs } from "./core/failure-classifier.js";
 import { atomicWriteFileSync } from "./core/atomic-file.js";
+import { resolveQuotaSettings, type QuotaConfig, type QuotaSettings } from "./core/quota-config.js";
+import {
+  __resetQuotaStoresForTest,
+  applicableScopes,
+  createQuotaStash,
+  findQuotaBlock,
+  formatLocalTime,
+  getQuotaStore,
+  observeQuotaResponse,
+  planQuotaFailure,
+  type QuotaBlock,
+  type QuotaCooldownStore,
+  type QuotaResponseStash,
+} from "./core/quota-cooldown.js";
 
 const ROUTER_API = "pi-router" as Api;
 const ROUTER_DUMMY_API_KEY = "router";
@@ -184,6 +198,8 @@ import { commonGroupCapabilities, groupContextIncompatibility } from './core/gro
 
 type RouterConfig = {
   groups?: RouterGroupConfig[];
+  /** Quota-aware, account-scoped cooldowns from provider reset metadata (issue #13). */
+  quota?: QuotaConfig;
   allowance?: AllowanceConfig;
   routingPolicy?: RoutingPolicy;
   routeMetadata?: Record<string, RouteMetadata>;
@@ -256,6 +272,8 @@ type StickyRecord = {
   successCount: number;  // Consecutive success count
   lastSuccess: number;  // Timestamp of last success
   lastUpdate: number;  // Timestamp of last update
+  /** Quota scope that displaced this pin from a preferred route; dropped once the scope is inactive. */
+  displacedBy?: string;
 };
 
 type RouterModelConfig = {
@@ -1481,6 +1499,12 @@ function loadConfig(): RouterConfig {
     const content = fs.readFileSync(configPath, "utf-8");
     const config = JSON.parse(content) as RouterConfig;
     validateGroups(config);
+    // A bad quota block must not disable routing: notify and run with quotas off.
+    const quotaCheck = resolveQuotaSettings(config.quota);
+    if (quotaCheck.error) {
+      console.error("[pi-router] Invalid quota configuration; quota cooldowns disabled:", quotaCheck.error);
+      getRouterState().currentUi?.notify?.(`Invalid pi-router quota configuration (quota cooldowns disabled): ${quotaCheck.error}`, 'warning');
+    }
     return {
       strategy: "channelFirst",
       auto: true,
@@ -1514,6 +1538,10 @@ function saveConfig(config: RouterConfig): void {
   }
   
   validateGroups(config);
+  // Non-throwing (saveConfig also runs from the sticky timer): an invalid quota
+  // block is preserved as written and simply leaves quota cooldowns disabled.
+  const quotaError = resolveQuotaSettings(config.quota).error;
+  if (quotaError) debugLog(`[pi-router] Saving config with invalid quota block (quota cooldowns disabled): ${quotaError}`);
   try {
     atomicWriteFileSync(configPath, JSON.stringify(addConfigComments(config), null, 2), "utf8");
     writeConfigReadme(configPath);
@@ -1538,6 +1566,10 @@ function addConfigComments(config: RouterConfig): Record<string, unknown> {
     ...(config.routeMetadata ? { routeMetadata: config.routeMetadata } : {}),
     ...(config.affinity ? { affinity: config.affinity } : {}),
     ...(config.failoverBudget ? { failoverBudget: config.failoverBudget } : {}),
+    ...(config.quota !== undefined ? {
+      _comment_quota: "配额冷却(默认开启): providers.<provider>.account 让共用同一订阅的 provider 共享冷却；scope=model 改为按模型冷却；allowOverage=false 时 Extra Usage 也触发冷却；maxResetMs 为重置时间上限(默认 8 天)。状态见 /router quota",
+      quota: config.quota,
+    } : {}),
     strategy: config.strategy ?? "channelFirst",
     _comment_auto: "是否注册 router/auto 并在无 models 时自动发现多通道模型",
     auto: config.auto ?? true,
@@ -1825,6 +1857,7 @@ async function showRouterMenu(ctx: any, config: RouterConfig): Promise<void> {
     { value: "status", label: "status", description: "Show router status" },
     { value: "list", label: "list", description: "List configured models" },
     { value: "explain", label: "explain", description: "Show failures, latency, health" },
+    { value: "quota", label: "quota", description: "Show/clear provider quota cooldowns" },
     { value: "decisions", label: "decisions", description: "Show recent routing decisions" },
     { value: "probes", label: "probes", description: "Show background health probes" },
     { value: "pricing", label: "pricing", description: "Show per-channel pricing" },
@@ -2764,7 +2797,7 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
   
   // Register /router command
   pi.registerCommand("router", {
-    description: "pi-router operations (config, status, list, explain, decisions, probes, pricing, sync, diff, sticky, reset, debug-footer)",
+    description: "pi-router operations (config, status, list, explain, quota, decisions, probes, pricing, sync, diff, sticky, reset, debug-footer)",
     getArgumentCompletions: (prefix: string) => runWithSessionState(() => {
       // Handle trailing space: user typed "config " then hit tab
       const hasTrailingSpace = prefix.endsWith(' ');
@@ -2777,6 +2810,7 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
           { value: "status", label: "status", description: "Show router status" },
           { value: "list", label: "list", description: "List configured models" },
           { value: "explain", label: "explain", description: "Show failures, latency, health" },
+          { value: "quota", label: "quota", description: "Show/clear provider quota cooldowns" },
           { value: "decisions", label: "decisions", description: "Show recent routing decisions" },
           { value: "probes", label: "probes", description: "Show background health probes" },
           { value: "pricing", label: "pricing", description: "Show per-channel pricing" },
@@ -2812,6 +2846,29 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
         return filtered.length > 0 ? filtered : null;
       }
       
+      // Quota: "quota " → clear; "quota clear " → scopes
+      if (firstCmd === 'quota') {
+        if (parts.length === 1 || (parts.length === 2 && !hasTrailingSpace)) {
+          const secondPart = (parts[1] || '').toLowerCase();
+          const items = [{ value: "clear", label: "clear", description: "Lift a quota cooldown early" }]
+            .filter(cmd => cmd.value.startsWith(secondPart))
+            .map(cmd => ({ ...cmd, value: `${parts[0]} ${cmd.value}` }));
+          return items.length > 0 ? items : null;
+        }
+        if (parts[1]?.toLowerCase() === 'clear') {
+          const thirdPart = parts[2] || '';
+          let scopes: string[] = [];
+          try { scopes = getQuotaStore(getQuotaStorePath()).entries().map(entry => entry.scope); } catch { /* ignore */ }
+          const items = [
+            { value: "all", label: "all", description: "Clear every quota cooldown" },
+            ...scopes.map(scope => ({ value: scope, label: scope, description: "Clear this quota scope" })),
+          ].filter(cmd => cmd.value.startsWith(thirdPart))
+            .map(cmd => ({ ...cmd, value: `${parts[0]} clear ${cmd.value}` }));
+          return items.length > 0 ? items : null;
+        }
+        return null;
+      }
+
       // Second level: reset targets ("reset " / "reset a")
       if (firstCmd === 'reset') {
         const secondPart = (parts[1] || '').toLowerCase();
@@ -2843,6 +2900,60 @@ function initializeRouterExtension(pi: ExtensionAPI, sessionState: RouterState) 
   
   debugLog("[pi-router] /router command registered");
 
+}
+
+/** Configured routes (alias@routeKey) that a quota scope blocks. */
+function routesInQuotaScope(config: RouterConfig, scope: string): Array<{ modelId: string; routeKey: string }> {
+  const settings = getQuotaSettings(config);
+  const routes: Array<{ modelId: string; routeKey: string }> = [];
+  for (const model of config.models || []) {
+    for (const entry of getModelRouteEntries(model)) {
+      if (applicableScopes(entry.channel, entry.upstreamModelId, settings).includes(scope)) routes.push({ modelId: model.id, routeKey: entry.routeKey });
+    }
+  }
+  return routes;
+}
+
+/** Lines for `/router quota` and the explain "Quota Cooldowns" section. */
+function formatQuotaCooldownLines(config: RouterConfig): string[] {
+  const quotaError = config.quota !== undefined ? resolveQuotaSettings(config.quota).error : undefined;
+  if (quotaError) return [`  (disabled: invalid quota config: ${quotaError})`];
+  const runtime = getQuotaRuntime(config);
+  if (!runtime) return ["  (quota cooldowns disabled: quota.enabled=false)"];
+  const now = Date.now();
+  const entries = runtime.store.entries().sort((a, b) => a.scope.localeCompare(b.scope));
+  if (!entries.length) return ["  (none)"];
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const state = runtime.store.scopeState(entry.scope, now, false);
+    const status = state.state === "active"
+      ? `blocked, ${Math.ceil((state.until - now) / 1000)}s remaining`
+      : state.state === "expired" && state.probing
+        ? "reset passed, probe in progress"
+        : "reset passed, next request probes";
+    lines.push(`  ${entry.scope}: ${status}`);
+    lines.push(`    reason: ${entry.reason}${entry.claim ? `; window: ${entry.claim}` : ""}; source: ${entry.source}`);
+    lines.push(`    until: ${formatLocalTime(state.state === "absent" ? entry.until : state.until)}; recorded: ${formatLocalTime(entry.recordedAt)}`);
+    const routes = routesInQuotaScope(config, entry.scope);
+    lines.push(`    blocks: ${routes.length ? routes.map(r => `${r.modelId}@${r.routeKey}`).join(", ") : "(no configured route)"}`);
+  }
+  return lines;
+}
+
+/** `/router quota clear <scope|all>`: tombstones plus the alias cooldowns of routes in that scope (L-6). */
+function clearQuotaScopes(config: RouterConfig, target: string): { scopes: string[]; cooldownsCleared: number } {
+  const runtime = getQuotaRuntime(config) ?? { store: getQuotaStore(getQuotaStorePath()), settings: getQuotaSettings(config) };
+  const all = runtime.store.entries().map(entry => entry.scope);
+  const scopes = target === "all" ? all : all.filter(scope => scope === target);
+  if (!scopes.length) return { scopes: [], cooldownsCleared: 0 };
+  runtime.store.tombstone(scopes);
+  let cooldownsCleared = 0;
+  for (const scope of scopes) {
+    for (const route of routesInQuotaScope(config, scope)) {
+      if (getRouterState().cooldowns.delete(getRouteStateKey(route.modelId, route.routeKey))) cooldownsCleared++;
+    }
+  }
+  return { scopes, cooldownsCleared };
 }
 
 /**
@@ -2942,6 +3053,11 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
     }
     lines.push("");
     
+    // Provider quota scopes (shared across aliases and processes)
+    lines.push("Quota Cooldowns:");
+    lines.push(...formatQuotaCooldownLines(config));
+    lines.push("");
+
     // Cooldowns
     lines.push("Active Cooldowns:");
     const now = Date.now();
@@ -2963,7 +3079,7 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
     let totalFailures = 0;
     for (const [modelId, failures] of getRouterState().lastFailures.entries()) {
       const recent = failures.slice(-10);
-      for (const f of recent) if (f.classification) lines.push(`  ${modelId}@${f.channel}: ${f.classification.kind}; retryable=${f.classification.retryable}; retryAt=${f.classification.retryAt ?? 'unknown'}`);
+      for (const f of recent) if (f.classification) lines.push(`  ${modelId}@${f.channel}: ${f.classification.kind}; retryable=${f.classification.retryable}; retryAt=${f.classification.retryAt !== undefined ? formatLocalTime(f.classification.retryAt) : 'unknown'}${f.quotaScope ? `; quota scope=${f.quotaScope}` : ''}`);
       totalFailures += recent.length;
       recent.forEach(f => {
         const ago = Math.floor((now - f.timestamp) / 1000);
@@ -3026,6 +3142,23 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
     if (config.debug) {
       lines.push("  log file: router-<date>.log under logDir (sanitized per-attempt errors + latencies)");
     }
+    ctx.ui.notify(lines.join("\n"), "info");
+  } else if (subcommand === "quota") {
+    const rawParts = trimmedArgs.split(/\s+/);
+    if (parts[1] === "clear") {
+      const target = rawParts[2];
+      if (!target) {
+        ctx.ui.notify("Usage: /router quota clear <scope|all>\nRun /router quota to list scopes.", "info");
+        return;
+      }
+      const result = clearQuotaScopes(config, target === "ALL" ? "all" : target);
+      ctx.ui.notify(result.scopes.length
+        ? `Quota cooldowns cleared: ${result.scopes.join(", ")}\nAlias cooldowns removed: ${result.cooldownsCleared}`
+        : `No quota cooldown matches "${target}". Run /router quota to list scopes.`, "info");
+      return;
+    }
+    const lines = ["Quota Cooldowns:", ...formatQuotaCooldownLines(config), "", `Store: ${getQuotaStorePath()}`,
+      "Run '/router quota clear <scope>' (or 'all') to lift one early."];
     ctx.ui.notify(lines.join("\n"), "info");
   } else if (subcommand === "decisions") {
     // Show recent routing decisions
@@ -3316,6 +3449,7 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
     lines.push(`  Health status reset: ${result.healthReset}`);
     lines.push(`  Circuit breakers reset: ${result.circuitsReset}`);
     lines.push(`  Failure history cleared: ${result.failuresCleared} entries`);
+    lines.push(`  Quota cooldowns cleared: ${result.quotaCleared}`);
     if (target && target !== "all" && target !== "auto" && !(config.models || []).some(m => m.id === target)) {
       lines.push(`  note: "${target}" is not a configured model id. Configured: ${(config.models || []).map(m => m.id).join(", ") || "(none)"}`);
     }
@@ -3389,6 +3523,7 @@ async function routerHandler(args: string, ctx: any): Promise<void> {
       "  /router status    - Show router status\n" +
       "  /router list      - List configured models\n" +
       "  /router explain   - Show failures, latency, health\n" +
+      "  /router quota     - Show/clear provider quota cooldowns\n" +
       "  /router decisions - Show recent routing decisions\n" +
       "  /router probes    - Show background health probes\n" +
       "  /router pricing   - Show per-channel pricing\n" +
@@ -3721,8 +3856,10 @@ type RouterState = {
   affinity: RouteAffinity;
   budgets: WeakMap<AssistantMessageEventStream, FailoverBudget>;
   activeChannels: Map<string, string>;  // modelId -> current active routeKey
+  /** Legacy alias pin -> quota scope that displaced it (lives and dies with activeChannels entries). */
+  pinDisplacedBy: Map<string, string>;
   cooldowns: Map<string, number>;  // "modelId@routeKey" -> cooldown end timestamp
-  lastFailures: Map<string, { channel: string; error: string; timestamp: number; classification?: FailureClassification }[]>;  // modelId -> failure history
+  lastFailures: Map<string, { channel: string; error: string; timestamp: number; classification?: FailureClassification; quotaScope?: string }[]>;  // modelId -> failure history
   currentRouterConfig: RouterConfig | null;
   configFileMtimeMs: number | null;
   autoSyncChecked: boolean;
@@ -3781,6 +3918,7 @@ function createRouterState(): RouterState {
     affinity: new RouteAffinity(),
     budgets: new WeakMap(),
     activeChannels: new Map(),
+    pinDisplacedBy: new Map(),
     cooldowns: new Map(),
     lastFailures: new Map(),
     currentRouterConfig: null,
@@ -3817,6 +3955,111 @@ const routerStateStorage = new AsyncLocalStorage<RouterState>();
 
 function getRouterState(): RouterState {
   return routerStateStorage.getStore() || fallbackRouterState;
+}
+
+// ---------------------------------------------------------------------------
+// Quota cooldowns (issue #13): shared, file-backed, account/family/model scoped.
+// ---------------------------------------------------------------------------
+
+let quotaStorePathOverride: string | null = null;
+const quotaSettingsCache = new WeakMap<object, QuotaSettings>();
+/** Per-attempt response stash, keyed by the stream forwardToProvider returns. */
+const quotaStashes = new WeakMap<AssistantMessageEventStream, QuotaResponseStash>();
+
+/** Dedicated file: never pi-router.json, whose mtime would force a config reload. */
+function getQuotaStorePath(): string {
+  return quotaStorePathOverride || path.join(getPiConfigDir(), "pi-router", "quota-cooldowns.json");
+}
+
+function getQuotaSettings(config?: RouterConfig | null): QuotaSettings {
+  if (!config) return resolveQuotaSettings(undefined).settings;
+  let settings = quotaSettingsCache.get(config);
+  if (!settings) {
+    settings = resolveQuotaSettings(config.quota).settings;
+    quotaSettingsCache.set(config, settings);
+  }
+  return settings;
+}
+
+type QuotaRuntime = { store: QuotaCooldownStore; settings: QuotaSettings };
+
+function getQuotaRuntime(config?: RouterConfig | null): QuotaRuntime | undefined {
+  const settings = getQuotaSettings(config);
+  if (!settings.enabled) return undefined;
+  const store = getQuotaStore(getQuotaStorePath(), { log: message => debugLog(`[pi-router] ${message}`) });
+  store.setHorizon(settings.maxResetMs);
+  return { store, settings };
+}
+
+function getRouteQuotaBlock(config: RouterConfig | null | undefined, model: Pick<PiModel, "provider" | "id">): QuotaBlock | undefined {
+  const runtime = getQuotaRuntime(config);
+  if (!runtime) return undefined;
+  try {
+    return findQuotaBlock(runtime.store, runtime.settings, model.provider, model.id);
+  } catch (err) {
+    debugLog("[pi-router] Quota block lookup failed:", err);
+    return undefined;
+  }
+}
+
+/** Safety release for pins in long autonomous tool loops (L4-3). */
+const QUOTA_PIN_SAFETY_RELEASE_MS = 30 * 60 * 1000;
+
+/**
+ * A displaced pin may be released when its scope is no longer active (expired,
+ * tombstoned or GC'd). Without a request boundary it is still released once
+ * the scope has been inactive for 30 minutes.
+ */
+function quotaPinReleaseCheck(config: RouterConfig | null | undefined): (scope: string, boundary: boolean) => boolean {
+  const runtime = getQuotaRuntime(config);
+  const now = Date.now();
+  return (scope: string, boundary: boolean) => {
+    if (!runtime) return true;
+    const state = runtime.store.scopeState(scope, now);
+    if (state.state === "active") return false;
+    if (boundary) return true;
+    const inactiveSince = state.state === "expired" ? state.until : (state.clearedAt ?? 0);
+    return now - inactiveSince > QUOTA_PIN_SAFETY_RELEASE_MS;
+  };
+}
+
+/** A request whose last context message is the user's (not a toolResult/system continuation). */
+function isNewUserRequest(context: Context | undefined): boolean {
+  const messages = context?.messages;
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  return (messages[messages.length - 1] as any)?.role === "user";
+}
+
+/**
+ * Legacy alias pin with displacement carry-over (R3-H1): a new displacement
+ * sets the mark; a success on the same route keeps it; a move clears it.
+ */
+function setLegacyPin(aliasId: string, routeKey: string, displacedBy?: string): void {
+  const state = getRouterState();
+  const prior = state.activeChannels.get(aliasId);
+  state.activeChannels.set(aliasId, routeKey);
+  if (displacedBy) state.pinDisplacedBy.set(aliasId, displacedBy);
+  else if (prior !== routeKey) state.pinDisplacedBy.delete(aliasId);
+}
+
+function deleteLegacyPin(aliasId: string): boolean {
+  const state = getRouterState();
+  state.pinDisplacedBy.delete(aliasId);
+  return state.activeChannels.delete(aliasId);
+}
+
+type QuotaSkip = { label: string; reason: "quota" | "quota-probe"; scope?: string; until?: number };
+
+function describeQuotaSkip(skip: QuotaSkip): string {
+  if (skip.reason === "quota-probe") {
+    return `${skip.label}: quota reset passed for ${skip.scope ?? "its scope"}; probe in progress`;
+  }
+  return `${skip.label}: quota cooldown ${skip.scope ?? ""} until ${skip.until ? formatLocalTime(skip.until) : "unknown"}`.replace("  ", " ");
+}
+
+function quotaSkipLines(skips: QuotaSkip[]): string[] {
+  if (!skips.length) return [];
+  return ["Quota-skipped routes:", ...skips.map((skip, i) => `  ${i + 1}. ${describeQuotaSkip(skip)}`)];
 }
 
 
@@ -4206,8 +4449,22 @@ function routeAutoMode(
   
   debugLog(`[pi-router] Auto mode: trying ${configuredModels.length} models`);
   
+  // A pin displaced by a quota scope returns to the preferred order once that scope is inactive.
+  const autoV2 = !!(config.affinity?.mode && config.affinity.mode !== 'legacy');
+  const newUserRequest = isNewUserRequest(context);
+  const released = quotaPinReleaseCheck(config);
+  if (autoV2) {
+    if (getRouterState().affinity.releaseIfDisplaced('auto', released, newUserRequest)) debugLog('[pi-router] Auto affinity: quota displacement over; restoring preferred order');
+  } else {
+    const displacedBy = config.stickyRecords?.auto?.displacedBy;
+    if (displacedBy && released(displacedBy, newUserRequest)) {
+      debugLog(`[pi-router] Auto sticky: quota scope ${displacedBy} inactive; restoring preferred order`);
+      clearStickyRecord('auto', config);
+    }
+  }
+
   // Check sticky record first
-  const affinity = config.affinity?.mode && config.affinity.mode !== 'legacy'
+  const affinity = autoV2
     ? getRouterState().affinity.select('auto', config.affinity, Date.now()) : undefined;
   if (affinity) debugLog(`[pi-router] Auto affinity: ${affinity.reason}`);
   const stickyRecord: StickyRecord | undefined = affinity
@@ -4239,7 +4496,7 @@ function getRouteStateKey(modelId: string, routeKey: string): string {
 /**
  * Update sticky record on successful route
  */
-function updateStickyRecord(routerModelId: string, modelId: string, channel: string, config: RouterConfig, routeKey = channel, upstreamModelId?: string): void {
+function updateStickyRecord(routerModelId: string, modelId: string, channel: string, config: RouterConfig, routeKey = channel, upstreamModelId?: string, displacedBy?: string): void {
   if (config.sticky === false || (config.affinity?.mode && config.affinity.mode !== 'legacy')) return;
   
   if (!config.stickyRecords) {
@@ -4256,6 +4513,8 @@ function updateStickyRecord(routerModelId: string, modelId: string, channel: str
     existing.lastUpdate = now;
     existing.routeKey = routeKey;
     existing.upstreamModelId = upstreamModelId;
+    // Same (modelId, routeKey): keep an existing displacement unless this request saw a new one.
+    if (displacedBy) existing.displacedBy = displacedBy;
   } else {
     // New route
     config.stickyRecords[routerModelId] = {
@@ -4266,6 +4525,7 @@ function updateStickyRecord(routerModelId: string, modelId: string, channel: str
       successCount: 1,
       lastSuccess: now,
       lastUpdate: now,
+      ...(displacedBy ? { displacedBy } : {}),
     };
   }
   
@@ -4308,11 +4568,12 @@ function resetRoutingPointer(
   healthReset: number;
   circuitsReset: number;
   failuresCleared: number;
+  quotaCleared: number;
 } {
   const scope = target && target !== "all" ? target : "all";
   if (config.groups?.some(g => g.id === scope)) {
     getRouterState().affinity.delete(`group:${scope}`);
-    return { scope, stickyCleared: [], activeChannelsCleared: 0, cooldownsCleared: 0, healthReset: 0, circuitsReset: 0, failuresCleared: 0 };
+    return { scope, stickyCleared: [], activeChannelsCleared: 0, cooldownsCleared: 0, healthReset: 0, circuitsReset: 0, failuresCleared: 0, quotaCleared: 0 };
   }
   const models = config.models || [];
   const targetModelIds =
@@ -4339,7 +4600,8 @@ function resetRoutingPointer(
   let activeChannelsCleared = 0;
   let failuresCleared = 0;
   for (const mid of targetModelIds) {
-    if (getRouterState().activeChannels.delete(mid)) activeChannelsCleared++;
+    // Deleting the pin also drops its quota displacement record.
+    if (deleteLegacyPin(mid)) activeChannelsCleared++;
     const failures = getRouterState().lastFailures.get(mid);
     if (failures && failures.length > 0) {
       failuresCleared += failures.length;
@@ -4370,10 +4632,20 @@ function resetRoutingPointer(
     }
   }
 
-  getRouterState().affinity.clear();
-  debugLog(`[pi-router] Pointer reset (scope=${scope}): sticky=${stickyCleared.join(",") || "none"}, cooldowns=${cooldownsCleared}, health=${healthReset}, circuits=${circuitsReset}, failures=${failuresCleared}`);
+  // A full reset also clears provider quota cooldowns (persisted tombstones, every process sees them).
+  let quotaCleared = 0;
+  if (scope === "all") {
+    const runtime = getQuotaRuntime(config);
+    if (runtime) {
+      quotaCleared = runtime.store.entries().length;
+      if (quotaCleared > 0) runtime.store.tombstone("all");
+    }
+  }
 
-  return { scope, stickyCleared, activeChannelsCleared, cooldownsCleared, healthReset, circuitsReset, failuresCleared };
+  getRouterState().affinity.clear();
+  debugLog(`[pi-router] Pointer reset (scope=${scope}): sticky=${stickyCleared.join(",") || "none"}, cooldowns=${cooldownsCleared}, health=${healthReset}, circuits=${circuitsReset}, failures=${failuresCleared}, quota=${quotaCleared}`);
+
+  return { scope, stickyCleared, activeChannelsCleared, cooldownsCleared, healthReset, circuitsReset, failuresCleared, quotaCleared };
 }
 
 
@@ -4390,6 +4662,8 @@ function scheduleStickyPersist(config: RouterConfig): void {
 
 type ExecuteRouteAttemptParams = CoreExecuteRouteAttemptParams<PiModel, RouterModelConfig, RouterConfig> & {
   route: ResolvedModelRoute;
+  /** Quota scope that displaced an earlier candidate in this request; stored on the pin on success. */
+  displacedBy?: string;
 };
 
 /** Bind the reusable route executor to pi-router's session state and metrics. */
@@ -4406,6 +4680,8 @@ function getRequestBudget(stream: AssistantMessageEventStream, config: RouterCon
   }
   return budget;
 }
+
+type QuotaProbeLease = { owner: string; scopes: string[]; acquiredAt: number };
 
 async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<RouteAttemptExecutionResult> {
   const budget = getRequestBudget(params.outputStream, params.config);
@@ -4430,32 +4706,129 @@ async function executeRouteAttempt(params: ExecuteRouteAttemptParams): Promise<R
       return Promise.resolve({ status: 'skipped', reason: 'capability' });
     }
   }
-  const result = await executeRouteAttemptCore<PiModel, RouterModelConfig, RouterConfig>({
-    ...effective,
-    onAdmitted: () => { budget?.admit(); params.onAdmitted?.(); },
-    onSuccess: latency => {
-      if (params.config.affinity?.mode && params.config.affinity.mode !== 'legacy') {
-        getRouterState().affinity.success(params.virtualModelId, params.modelConfig.id, params.route.routeKey,
-          params.route.channel, params.config.affinity, Date.now(), params.options?.cacheRetention === 'long' || params.options?.cacheRetention === 'short');
-      }
-      params.onSuccess?.(latency);
-    },
-  }, {
-    getCooldownEnd: (stateModelId, routeKey) => getRouterState().cooldowns.get(getRouteStateKey(stateModelId, routeKey)),
-    canAttempt: canAttemptChannel,
-    forward: forwardToProvider,
-    relay: relayProviderStream,
-    recordLatency,
-    recordFailure,
-    updateHealth: updateHealthStatus,
-    recordCircuit: recordCircuitOutcome,
-    releaseCircuit: releaseCircuitAttempt,
-    debugLog: message => debugLog(`[pi-router] ${message}`),
-  });
+
+  // Quota state for this attempt. The probe lease is owned here, so alias,
+  // auto, group and model-fallback paths all resolve it the same way.
+  const quota = getQuotaRuntime(params.config);
+  const quotaSettings = getQuotaSettings(params.config);
+  const upstream = params.route.model;
+  let lastStream: AssistantMessageEventStream | undefined;
+  let lease: QuotaProbeLease | undefined;
+  let leaseResolved = false;
+  const resolveLease = (commit: boolean) => {
+    if (!lease || leaseResolved || !quota) return;
+    leaseResolved = true;
+    try {
+      // clearedAt = acquiredAt: anything recorded during the probe survives (R3-M2, L4-1).
+      if (commit) quota.store.tombstone(lease.scopes, lease.acquiredAt, lease.owner);
+      else quota.store.release(lease.scopes, lease.owner);
+      debugLog(`[pi-router] Quota probe ${commit ? 'committed' : 'released'} for ${lease.scopes.join(', ')}`);
+    } catch (err) {
+      debugLog('[pi-router] Quota probe resolution failed:', err);
+    }
+  };
+
+  let result: RouteAttemptExecutionResult;
+  try {
+    result = await executeRouteAttemptCore<PiModel, RouterModelConfig, RouterConfig>({
+      ...effective,
+      onAdmitted: () => { budget?.admit(); params.onAdmitted?.(); },
+      onCommit: latency => {
+        resolveLease(true);
+        params.onCommit?.(latency);
+      },
+      onSuccess: latency => {
+        if (params.config.affinity?.mode && params.config.affinity.mode !== 'legacy') {
+          getRouterState().affinity.success(params.virtualModelId, params.modelConfig.id, params.route.routeKey,
+            params.route.channel, params.config.affinity, Date.now(), params.options?.cacheRetention === 'long' || params.options?.cacheRetention === 'short',
+            params.displacedBy);
+        }
+        params.onSuccess?.(latency);
+      },
+    }, {
+      getQuotaBlock: quota ? () => {
+        const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
+        return block ? { kind: block.kind, scope: block.scope, until: block.until } : undefined;
+      } : undefined,
+      tryAcquireQuotaProbe: quota ? () => {
+        const owner = `${process.pid}:${crypto.randomUUID()}`;
+        const timeoutMs = getRouterTimeoutMs(effective.options, effective.config);
+        const leaseMs = Math.min(120000, Math.max(30000, timeoutMs > 0 ? timeoutMs : 120000));
+        const acquired = quota.store.tryAcquire(applicableScopes(upstream.provider, upstream.id, quota.settings), owner, leaseMs);
+        if (!acquired.ok) {
+          const lost = acquired as Extract<typeof acquired, { ok: false }>;
+          return { ok: false as const, reason: lost.reason, scope: lost.scope };
+        }
+        if (acquired.leased.length) {
+          lease = { owner, scopes: acquired.leased, acquiredAt: acquired.acquiredAt };
+          debugLog(`[pi-router] Quota probe lease acquired for ${acquired.leased.join(', ')}`);
+        }
+        return { ok: true as const };
+      } : undefined,
+      getCooldownEnd: (stateModelId, routeKey) => getRouterState().cooldowns.get(getRouteStateKey(stateModelId, routeKey)),
+      canAttempt: canAttemptChannel,
+      forward: (...args) => (lastStream = forwardToProvider(...args)),
+      relay: relayProviderStream,
+      recordLatency,
+      recordFailure: (stateModelId, routeKey, error, config, modelConfig, details) => {
+        const classification = details ?? classifyFailure(error);
+        const configuredCooldownMs = modelConfig.failover?.cooldownMs || config.failover?.cooldownMs || 60000;
+        const plan = planQuotaFailure({
+          settings: quotaSettings,
+          provider: upstream.provider,
+          modelId: upstream.id,
+          error,
+          details: classification,
+          stash: lastStream ? quotaStashes.get(lastStream) : undefined,
+          configuredCooldownMs,
+          leasedScopes: lease?.scopes,
+          respectRetryAfter: config.failoverBudget?.respectRetryAfter,
+          log: message => debugLog(`[pi-router] ${message}`),
+        });
+        // Streaming failures carry no headers; recover Retry-After from the response stash.
+        const effectiveDetails = plan.retryAt !== undefined && classification.retryAt === undefined
+          ? { ...classification, retryAt: plan.retryAt } : details;
+        let quotaScope: { scope: string; until: number } | undefined;
+        if (quota) {
+          for (const record of plan.records) {
+            try { quota.store.record(record); } catch (err) { debugLog('[pi-router] Quota record failed:', err); }
+          }
+          if (classification.kind === 'quota-exhausted') {
+            const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
+            if (block?.kind === 'active') quotaScope = { scope: block.scope, until: block.until };
+          }
+        }
+        recordFailure(stateModelId, routeKey, error, config, modelConfig, effectiveDetails, quotaScope);
+      },
+      updateHealth: updateHealthStatus,
+      recordCircuit: recordCircuitOutcome,
+      releaseCircuit: releaseCircuitAttempt,
+      debugLog: message => debugLog(`[pi-router] ${message}`),
+    });
+  } finally {
+    resolveLease(false);
+  }
+  if (result.status === 'failed' && !result.aborted && quota) {
+    // Providers await onResponse before surfacing the error, so the scope is recorded by now.
+    const block = findQuotaBlock(quota.store, quota.settings, upstream.provider, upstream.id);
+    if (block?.kind === 'active') result = { ...result, quotaScope: block.scope };
+  }
   if (budget?.remaining() === 0 && result.status === 'failed') {
     return { ...result, error: 'failover budget: total wait deadline reached', aborted: true };
   }
   return result;
+}
+
+/** First quota displacement seen in this request (skip with quota/quota-probe or a quota-scoped failure). */
+function quotaDisplacementOf(result: RouteAttemptExecutionResult): string | undefined {
+  if (result.status === 'skipped' && (result.reason === 'quota' || result.reason === 'quota-probe')) return result.scope;
+  if (result.status === 'failed') return result.quotaScope;
+  return undefined;
+}
+
+function quotaSkipOf(label: string, result: RouteAttemptExecutionResult): QuotaSkip | undefined {
+  if (result.status !== 'skipped' || (result.reason !== 'quota' && result.reason !== 'quota-probe')) return undefined;
+  return { label, reason: result.reason, scope: result.scope, until: result.until };
 }
 
 async function relayAutoAttempt(
@@ -4469,8 +4842,9 @@ async function relayAutoAttempt(
   config: RouterConfig,
   eventStream: AssistantMessageEventStream,
   attemptedRoutes: string[],
-  attemptedChannels: string[]
-): Promise<boolean> {
+  attemptedChannels: string[],
+  displacedBy?: string,
+): Promise<{ done: boolean; result: RouteAttemptExecutionResult }> {
   const channel = route.channel;
   const targetModel = route.model;
   const canonicalKey = `${modelConfig.id}@${channel}`;
@@ -4486,6 +4860,7 @@ async function relayAutoAttempt(
     config,
     outputStream: eventStream,
     virtualModelId: routerModelId,
+    displacedBy,
     onAdmitted: () => {
       attemptedRoutes.push(displayKey);
       attemptedChannels.push(route.routeLabel);
@@ -4510,18 +4885,19 @@ async function relayAutoAttempt(
       }
     },
     onSuccess: () => {
+      // Display-only for "auto"; the auto pin itself is the sticky record / affinity.
       getRouterState().activeChannels.set(routerModelId, route.routeKey);
-      updateStickyRecord(routerModelId, modelConfig.id, channel, config, route.routeKey, route.upstreamId);
+      updateStickyRecord(routerModelId, modelConfig.id, channel, config, route.routeKey, route.upstreamId, displacedBy);
     },
   });
 
   if (result.status === "skipped") {
-    return false;
+    return { done: false, result };
   }
 
   if (result.status === "succeeded") {
     eventStream.end();
-    return true;
+    return { done: true, result };
   }
 
   const { error, aborted, committed } = result;
@@ -4532,18 +4908,18 @@ async function relayAutoAttempt(
     updateFooterStatus(routerModelId, channel, targetModel.id, "aborted", [...attemptedChannels], error, targetModel.api);
     eventStream.push(createRouterErrorEvent(routerModelId, "router", ROUTER_API, error, "aborted"));
     eventStream.end();
-    return true;
+    return { done: true, result };
   }
 
   if (committed) {
     updateFooterStatus(routerModelId, channel, targetModel.id, "failed", [...attemptedChannels], error, targetModel.api);
     eventStream.push(createRouterErrorEvent(routerModelId, "router", ROUTER_API, formatUserFacingFailure(error)));
     eventStream.end();
-    return true;
+    return { done: true, result };
   }
 
   updateFooterStatus(routerModelId, channel, targetModel.id, "failed", [...attemptedChannels], error, targetModel.api);
-  return false;
+  return { done: false, result };
 }
 
 /**
@@ -4560,6 +4936,8 @@ function routeAutoChannelFirst(
   const eventStream = createAssistantMessageEventStream();
   const attemptedRoutes: string[] = [];
   const attemptedChannels: string[] = [];
+  let quotaDisplacement: string | undefined;
+  const quotaSkips: QuotaSkip[] = [];
   
   (async () => {
     try {
@@ -4573,7 +4951,7 @@ function routeAutoChannelFirst(
         
         if (stickyRoute && stickyModelConfig) {
           debugLog(`[pi-router] Auto mode: trying sticky ${stickyKey}`);
-          const ok = await relayAutoAttempt(
+          const attempt = await relayAutoAttempt(
             "auto",
             stickyModelConfig,
             stickyRoute,
@@ -4584,9 +4962,13 @@ function routeAutoChannelFirst(
             config,
             eventStream,
             attemptedRoutes,
-            attemptedChannels
+            attemptedChannels,
+            quotaDisplacement,
           );
-          if (ok) return;
+          quotaDisplacement ??= quotaDisplacementOf(attempt.result);
+          const quotaSkip = quotaSkipOf(stickyKey, attempt.result);
+          if (quotaSkip) quotaSkips.push(quotaSkip);
+          if (attempt.done) return;
           debugLog(`[pi-router] Auto mode: sticky ${stickyKey} failed, falling back`);
           clearStickyRecord("auto", config);
         } else {
@@ -4599,7 +4981,7 @@ function routeAutoChannelFirst(
       for (const modelConfig of configuredModels) {
         debugLog(`[pi-router] Auto mode trying model: ${modelConfig.id}`);
         
-        const routeOrder = determineRouteOrder(modelConfig.id, modelConfig, config);
+        const routeOrder = determineRouteOrder(modelConfig.id, modelConfig, config, isNewUserRequest(context));
         
         for (const routeEntry of routeOrder) {
           const key = `${modelConfig.id}@${routeEntry.routeKey}`;
@@ -4611,7 +4993,7 @@ function routeAutoChannelFirst(
           }
 
           debugLog(`[pi-router] Auto mode attempting ${key}...`);
-          const ok = await relayAutoAttempt(
+          const attempt = await relayAutoAttempt(
             "auto",
             modelConfig,
             route,
@@ -4622,9 +5004,13 @@ function routeAutoChannelFirst(
             config,
             eventStream,
             attemptedRoutes,
-            attemptedChannels
+            attemptedChannels,
+            quotaDisplacement,
           );
-          if (ok) return;
+          quotaDisplacement ??= quotaDisplacementOf(attempt.result);
+          const quotaSkip = quotaSkipOf(key, attempt.result);
+          if (quotaSkip) quotaSkips.push(quotaSkip);
+          if (attempt.done) return;
         }
       }
 
@@ -4633,6 +5019,7 @@ function routeAutoChannelFirst(
         `[pi-router] Auto router failed: all configured routes were exhausted.`,
         attemptedRoutes.length > 0 ? `Tried routes: ${attemptedRoutes.join(" → ")}` : "Tried routes: none",
         failures.length > 0 ? "Recent failures:\n" + failures.map((f, i) => `  ${i + 1}. ${f.channel}: ${formatUserFacingFailure(f.error)}`).join("\n") : "Recent failures: none recorded",
+        ...quotaSkipLines(quotaSkips),
         "Run '/router explain' for detailed diagnostics.",
         "Run '/router reset' to clear the pointer/cooldowns and retry from chain index 0.",
       ].join("\n");
@@ -4677,6 +5064,8 @@ function routeAutoCustom(
   const eventStream = createAssistantMessageEventStream();
   const attemptedRoutes: string[] = [];
   const attemptedChannels: string[] = [];
+  let quotaDisplacement: string | undefined;
+  const quotaSkips: QuotaSkip[] = [];
 
   (async () => {
     try {
@@ -4699,7 +5088,7 @@ function routeAutoCustom(
 
         if (stickyRoute && stickyModelConfig) {
           debugLog(`[pi-router] Auto mode: trying sticky ${stickyKey}`);
-          const ok = await relayAutoAttempt(
+          const attempt = await relayAutoAttempt(
             "auto",
             stickyModelConfig,
             stickyRoute,
@@ -4710,9 +5099,13 @@ function routeAutoCustom(
             config,
             eventStream,
             attemptedRoutes,
-            attemptedChannels
+            attemptedChannels,
+            quotaDisplacement,
           );
-          if (ok) return;
+          quotaDisplacement ??= quotaDisplacementOf(attempt.result);
+          const quotaSkip = quotaSkipOf(stickyKey, attempt.result);
+          if (quotaSkip) quotaSkips.push(quotaSkip);
+          if (attempt.done) return;
           debugLog(`[pi-router] Auto mode: sticky ${stickyKey} failed, falling back`);
           clearStickyRecord("auto", config);
         } else {
@@ -4744,7 +5137,7 @@ function routeAutoCustom(
         }
 
         debugLog(`[pi-router] Auto mode attempting ${key}...`);
-        const ok = await relayAutoAttempt(
+        const attempt = await relayAutoAttempt(
           "auto",
           modelConfig,
           route,
@@ -4755,9 +5148,13 @@ function routeAutoCustom(
           config,
           eventStream,
           attemptedRoutes,
-          attemptedChannels
+          attemptedChannels,
+          quotaDisplacement,
         );
-        if (ok) return;
+        quotaDisplacement ??= quotaDisplacementOf(attempt.result);
+        const quotaSkip = quotaSkipOf(key, attempt.result);
+        if (quotaSkip) quotaSkips.push(quotaSkip);
+        if (attempt.done) return;
       }
 
       const failures = Array.from(getRouterState().lastFailures.values()).flat().slice(-Math.max(1, attemptedRoutes.length));
@@ -4765,6 +5162,7 @@ function routeAutoCustom(
         `[pi-router] Auto router failed: all custom routes were exhausted.`,
         attemptedRoutes.length > 0 ? `Tried routes: ${attemptedRoutes.join(" → ")}` : "Tried routes: none",
         failures.length > 0 ? "Recent failures:\n" + failures.map((f, i) => `  ${i + 1}. ${f.channel}: ${formatUserFacingFailure(f.error)}`).join("\n") : "Recent failures: none recorded",
+        ...quotaSkipLines(quotaSkips),
         "Run '/router explain' for detailed diagnostics.",
         "Run '/router reset' to clear the pointer/cooldowns and retry from chain index 0.",
       ].join("\n");
@@ -4816,7 +5214,7 @@ function routeRequest(
   debugLog(`[pi-router] Available channels: ${modelConfig.channels.join(", ")}`);
   
   // Determine channel order based on strategy
-  const channelOrder = determineChannelOrder(modelId, modelConfig, config);
+  const channelOrder = determineChannelOrder(modelId, modelConfig, config, isNewUserRequest(context));
   
   debugLog(`[pi-router] Channel order: ${channelOrder.join(" → ")}`);
   
@@ -4840,6 +5238,9 @@ function createGroupStream(
   const stream = createAssistantMessageEventStream();
   const affinity = { mode: 'session' as const, returnToPreferred: false, ...group.affinity };
   const key = `group:${group.id}`;
+  if (getRouterState().affinity.releaseIfDisplaced(key, quotaPinReleaseCheck(config), isNewUserRequest(context))) {
+    debugLog(`[pi-router] Group ${group.id}: quota displacement over; restoring preferred member order`);
+  }
   const pin = getRouterState().affinity.select(key, affinity, Date.now());
   const requestConfig: RouterConfig = { ...config, affinity: undefined, sticky: false,
     failoverBudget: groupBudget(config.failoverBudget, group.failoverBudget) };
@@ -4859,6 +5260,7 @@ function createGroupStream(
   const explanations: string[] = [];
   const attempted: string[] = [];
   const seen = new Set<string>();
+  let quotaDisplacement: string | undefined;
   debugLog(`[pi-router] Group router/${group.id}: ${pin.reason}; members ${ordered.map(({ member }) => member.id).join(' → ')}`);
   const stop = (error: string, aborted = false) => {
     stream.push(createRouterErrorEvent(group.id, 'router', ROUTER_API, error, aborted ? 'aborted' : 'error'));
@@ -4904,10 +5306,15 @@ function createGroupStream(
           updateFooterStatus(group.id, route.channel, route.model.id, 'success', [...attempted], undefined, route.model.api);
         },
         onSuccess: () => getRouterState().affinity.success(key, member.id, route.routeKey, route.channel, affinity, Date.now(),
-          routedOptions?.cacheRetention === 'short' || routedOptions?.cacheRetention === 'long'),
+          routedOptions?.cacheRetention === 'short' || routedOptions?.cacheRetention === 'long', quotaDisplacement),
       });
+      quotaDisplacement ??= quotaDisplacementOf(result);
       if (result.status === 'succeeded') { stream.end(); return; }
-      if (result.status === 'skipped') { explanations.push(`${label}: ${result.reason}`); continue; }
+      if (result.status === 'skipped') {
+        const quotaSkip = quotaSkipOf(label, result);
+        explanations.push(quotaSkip ? describeQuotaSkip(quotaSkip) : `${label}: ${result.reason}`);
+        continue;
+      }
       explanations.push(`${label}: ${formatUserFacingFailure(result.error)}`);
       updateRouteSnapshot(group.id, member.id, route.model, 'failed');
       updateFooterStatus(group.id, route.channel, route.model.id, result.aborted ? 'aborted' : 'failed', [...attempted], result.error, route.model.api);
@@ -4924,13 +5331,15 @@ function createGroupStream(
 function determineRouteOrder(
   modelId: string,
   modelConfig: RouterModelConfig,
-  config: RouterConfig
+  config: RouterConfig,
+  newUserRequest = false,
 ): RouterRouteEntry[] {
   let routes = [...getModelRouteEntries(modelConfig)];
 
   // If sticky mode and we have an active route, try it first. activeChannels
   // stores a routeKey for new configs and a channel name for legacy configs.
   const v2 = config.affinity?.mode && config.affinity.mode !== 'legacy';
+  if (modelConfig.sticky !== false && config.sticky !== false) releaseDisplacedAliasPin(modelId, config, !!v2, newUserRequest);
   const affinity = v2 ? getRouterState().affinity.select(modelId, config.affinity, Date.now()) : undefined;
   if (affinity) debugLog(`[pi-router] Affinity ${modelId}: ${affinity.reason}`);
   if (modelConfig.sticky !== false && config.sticky !== false) {
@@ -4956,6 +5365,30 @@ function determineRouteOrder(
     : orderEconomicRoutes(routes, config.routeMetadata ?? {}, config.routingPolicy ?? {}, Date.now());
   if (config.routingPolicy?.enabled) debugLog(`[pi-router] Policy ${modelId}: ${result.reason}`);
   return result.routes;
+}
+
+/**
+ * Drops an alias pin that a quota scope pushed onto a fallback route once that
+ * scope is inactive, at a request boundary (R3-H2 / L3-8), so the configured
+ * preference (e.g. Claude first) returns at the actual reset.
+ */
+function releaseDisplacedAliasPin(modelId: string, config: RouterConfig, v2: boolean, newUserRequest: boolean): void {
+  const released = quotaPinReleaseCheck(config);
+  if (v2) {
+    if (getRouterState().affinity.releaseIfDisplaced(modelId, released, newUserRequest)) {
+      debugLog(`[pi-router] Affinity ${modelId}: quota displacement over; restoring preferred order`);
+    }
+    return;
+  }
+  const scope = getRouterState().pinDisplacedBy.get(modelId);
+  if (!scope || !getRouterState().activeChannels.has(modelId)) {
+    if (scope) getRouterState().pinDisplacedBy.delete(modelId);
+    return;
+  }
+  if (released(scope, newUserRequest)) {
+    deleteLegacyPin(modelId);
+    debugLog(`[pi-router] Legacy sticky ${modelId}: quota scope ${scope} inactive; restoring preferred order`);
+  }
 }
 
 function refreshAllowances(config: RouterConfig): void {
@@ -5018,9 +5451,10 @@ function routeEntriesFromOrder(modelConfig: RouterModelConfig, order: string[]):
 function determineChannelOrder(
   modelId: string,
   modelConfig: RouterModelConfig,
-  config: RouterConfig
+  config: RouterConfig,
+  newUserRequest = false,
 ): string[] {
-  return determineRouteOrder(modelId, modelConfig, config).map(route => route.routeKey);
+  return determineRouteOrder(modelId, modelConfig, config, newUserRequest).map(route => route.routeKey);
 }
 
 function sortRoutesByCost(modelId: string, routes: RouterRouteEntry[]): RouterRouteEntry[] {
@@ -5357,6 +5791,13 @@ function forwardToProvider(
   const eventStream = createAssistantMessageEventStream();
   const linkedAbort = createLinkedAbortController(routedOptions?.signal);
   const unregisterAborter = registerProviderStreamAborter(eventStream, () => linkedAbort.controller.abort());
+  // Captured now, inside the router's AsyncLocalStorage context: the onResponse
+  // wrapper below may run from another call's long-lived provider loop and must
+  // never resolve router state itself.
+  const quotaStash = createQuotaStash();
+  quotaStashes.set(eventStream, quotaStash);
+  const quotaSettings = getQuotaSettings(config ?? getRouterState().currentRouterConfig);
+  const quotaStore = getQuotaRuntime(config ?? getRouterState().currentRouterConfig)?.store;
 
   (async () => {
     try {
@@ -5383,6 +5824,22 @@ function forwardToProvider(
       // per-attempt timeout in relayProviderStream and aborts this upstream request
       // itself when moving to the next channel.
       delete providerOptions.timeoutMs;
+      // Always installed, even when the caller passed no onResponse (gateway,
+      // health probes): record first (sync, never throws), then return the
+      // original callback's result so provider await semantics are kept.
+      const originalOnResponse = providerOptions.onResponse;
+      const quotaProvider = upstreamAuth.model.provider;
+      const quotaModelId = upstreamAuth.model.id;
+      providerOptions.onResponse = (response, responseModel) => {
+        observeQuotaResponse(quotaStash, response, {
+          store: quotaStore,
+          settings: quotaSettings,
+          provider: quotaProvider,
+          modelId: quotaModelId,
+          log: message => debugLog(`[pi-router] ${message}`),
+        });
+        return originalOnResponse?.(response, responseModel);
+      };
       debugLog(`[pi-router] Forwarding to ${model.provider} streamSimple`);
 
       const upstreamStream = streamThroughProvider(
@@ -5469,6 +5926,8 @@ function createFailoverStream(
   const sortStrategy = modelConfig.sortBy || config.sortBy || "config";
   const eventStream = createAssistantMessageEventStream();
   const routeOrder = routeEntriesFromOrder(modelConfig, channelOrder);
+  let quotaDisplacement: string | undefined;
+  const quotaSkips: QuotaSkip[] = [];
   
   const tryNextChannel = (): { channel: string; route: ResolvedModelRoute; targetModel: PiModel; routeDisplay: string } | null => {
     while (currentChannelIndex < routeOrder.length) {
@@ -5502,7 +5961,8 @@ function createFailoverStream(
           config,
           modelConfig,
           modelMap,
-          eventStream
+          eventStream,
+          quotaSkips,
         );
         return;
       }
@@ -5516,6 +5976,7 @@ function createFailoverStream(
         config,
         outputStream: eventStream,
         virtualModelId: modelId,
+        displacedBy: quotaDisplacement,
         onAdmitted: () => {
           debugLog(`[pi-router] Attempting ${attempt.routeDisplay}...`);
           attemptedChannels.push(attempt.route.routeLabel);
@@ -5540,9 +6001,13 @@ function createFailoverStream(
           }
         },
         onSuccess: () => {
-          getRouterState().activeChannels.set(modelId, attempt.route.routeKey);
+          setLegacyPin(modelId, attempt.route.routeKey, quotaDisplacement);
         },
       });
+
+      quotaDisplacement ??= quotaDisplacementOf(result);
+      const quotaSkip = quotaSkipOf(attempt.routeDisplay, result);
+      if (quotaSkip) quotaSkips.push(quotaSkip);
 
       if (result.status === "skipped") {
         continue;
@@ -5593,7 +6058,10 @@ function recordFailure(
   config: RouterConfig,
   modelConfig: RouterModelConfig,
   details?: FailureClassification,
+  /** Quota scope this failure produced; the alias cooldown never outlives its reset (L4-9). */
+  quota?: { scope: string; until: number },
 ): void {
+  const quotaUntil = quota?.until;
   const key = `${modelId}@${channel}`;
 
   // Record failure
@@ -5605,6 +6073,7 @@ function recordFailure(
     error,
     timestamp: Date.now(),
     classification: details ?? classifyFailure(error),
+    ...(quota ? { quotaScope: quota.scope } : {}),
   });
   const history = getRouterState().lastFailures.get(modelId)!;
   if (history.length > 50) history.splice(0, history.length - 50);
@@ -5618,7 +6087,13 @@ function recordFailure(
   debugLog(`[pi-router] Failure classified as ${classification.kind}; applying ${cooldownMs}ms cooldown`);
 
   const retryAt = config.failoverBudget?.respectRetryAfter ? details?.retryAt : undefined;
-  getRouterState().cooldowns.set(key, Math.max(Date.now() + cooldownMs, retryAt ?? 0));
+  let cooldownEnd = Math.max(Date.now() + cooldownMs, retryAt ?? 0);
+  if (quotaUntil !== undefined && quotaUntil < cooldownEnd) {
+    // The quota scope already blocks the route; a longer alias cooldown would outlive the real reset.
+    cooldownEnd = Math.max(Date.now(), quotaUntil);
+    debugLog(`[pi-router] Alias cooldown for ${key} capped at quota reset ${formatLocalTime(quotaUntil)}`);
+  }
+  getRouterState().cooldowns.set(key, cooldownEnd);
 
   debugLog(`[pi-router] Applied ${cooldownMs}ms cooldown to ${key}`);
 }
@@ -5664,7 +6139,8 @@ async function tryModelFallback(
   config: RouterConfig,
   modelConfig: RouterModelConfig,
   modelMap: Map<string, PiModel>,
-  eventStream: AssistantMessageEventStream
+  eventStream: AssistantMessageEventStream,
+  quotaSkips: QuotaSkip[] = [],
 ): Promise<void> {
   const fallbackModels = modelConfig.fallbackModels || [];
   const attemptedFallbackRoutes: string[] = [];
@@ -5681,6 +6157,10 @@ async function tryModelFallback(
     ];
 
     errorLines.push(...formatUserFacingFailureList(recentFailures));
+    if (quotaSkips.length) {
+      errorLines.push("");
+      errorLines.push(...quotaSkipLines(quotaSkips));
+    }
 
     errorLines.push("");
     errorLines.push("Tried channels: " + modelConfig.channels.join(", "));
@@ -5764,7 +6244,10 @@ async function tryModelFallback(
           );
         } else {
           debugLog(`[pi-router] Generating context summary for model switch...`);
-          const summaryModel = resolveSummaryModel(config.summaryModel, modelMap, targetModel);
+          const configuredSummaryModel = resolveSummaryModel(config.summaryModel, modelMap, targetModel);
+          // Summary calls bypass admission; never spend them on a quota-blocked account.
+          const summaryModel = configuredSummaryModel !== targetModel && getRouteQuotaBlock(config, configuredSummaryModel)
+            ? targetModel : configuredSummaryModel;
           const requestBudget = getRequestBudget(eventStream, config);
           // Bounded failover must not spawn unbudgeted auxiliary LLM calls.
           // Use deterministic text transfer rather than stacking another retry chain.
@@ -5847,6 +6330,9 @@ async function tryModelFallback(
         },
       });
 
+      const fallbackQuotaSkip = quotaSkipOf(routeDisplay, result);
+      if (fallbackQuotaSkip) quotaSkips.push(fallbackQuotaSkip);
+
       if (result.status === "skipped") {
         continue;
       }
@@ -5909,6 +6395,7 @@ async function tryModelFallback(
     `Configured channels: ${modelConfig.channels.join(", ")}`,
     recentFailures.length > 0 ? "Recent failures:\n" + recentFailures.map((f, i) => `  ${i + 1}. ${f.channel}: ${formatUserFacingFailure(f.error)}`).join("\n") : "Recent failures: none recorded",
     fallbackFailures.length > 0 ? "Fallback failures:\n" + fallbackFailures.map((f, i) => `  ${i + 1}. ${f.route}: ${formatUserFacingFailure(f.error)}`).join("\n") : "Fallback failures: none recorded",
+    ...quotaSkipLines(quotaSkips),
     `Fallback models: ${modelConfig.fallbackModels?.map(f => f.id).join(", ") || "none"}`,
     "Run '/router explain' for detailed diagnostics.",
   ].join("\n");
@@ -6307,6 +6794,15 @@ async function probeChannel(
   const modelId = modelConfig.id;
   const channel = routeEntry.channel;
   
+  // Never spend a probe (or Extra Usage) on a quota-blocked account. Checked
+  // before canAttemptChannel, which can take the half-open slot. Probes never
+  // acquire or resolve a quota lease.
+  const quotaBlock = getRouteQuotaBlock(config, { provider: channel, id: routeEntry.upstreamModelId });
+  if (quotaBlock) {
+    debugLog(`[pi-router] Skipping probe for ${key} (quota scope ${quotaBlock.scope}${quotaBlock.kind === 'probe' ? ', probe in progress' : ''})`);
+    return;
+  }
+
   // Skip if circuit breaker is open
   if (!canAttemptChannel(modelId, routeEntry.routeKey)) {
     debugLog(`[pi-router] Skipping probe for ${key} (circuit breaker open)`);
@@ -6423,6 +6919,9 @@ function getHealthProbeResults(): HealthProbeResult[] {
 
 function __testResetInternalState(): void {
   getRouterState().activeChannels.clear();
+  getRouterState().pinDisplacedBy.clear();
+  __resetQuotaStoresForTest(true);
+  quotaStorePathOverride = null;
   getRouterState().cooldowns.clear();
   getRouterState().lastFailures.clear();
   getRouterState().currentUi = undefined;
@@ -6564,6 +7063,8 @@ function __testGetInternalState() {
     currentSessionManager: getRouterState().currentSessionManager,
     currentModelRegistry: getRouterState().currentModelRegistry,
     activeChannels: getRouterState().activeChannels,
+    pinDisplacedBy: getRouterState().pinDisplacedBy,
+    affinity: getRouterState().affinity,
     cooldowns: getRouterState().cooldowns,
     failures: getRouterState().lastFailures,
     latencies: getLatencyTracker().records,
@@ -6572,6 +7073,18 @@ function __testGetInternalState() {
     lastStatusUpdate: getRouterState().lastStatusUpdate,
     decisions: getDecisionLogger().decisions,
   };
+}
+
+function __testSetQuotaStorePath(filePath: string | null): void {
+  quotaStorePathOverride = filePath;
+}
+
+function __testGetQuotaStore(): QuotaCooldownStore {
+  return getQuotaStore(getQuotaStorePath());
+}
+
+function __testGetQuotaStorePath(): string {
+  return getQuotaStorePath();
 }
 
 function __testCreateRouterState(): RouterState {
@@ -6620,6 +7133,13 @@ export {
   buildModelMap,
   __testResetInternalState,
   __testGetInternalState,
+  __testSetQuotaStorePath,
+  __testGetQuotaStore,
+  __testGetQuotaStorePath,
+  forwardToProvider,
+  probeChannel,
+  routerHandler,
+  executeRouteAttempt as __testExecuteRouteAttempt,
   __testCreateRouterState,
   __testRunWithRouterState,
   __testSetPiConfigDir,
