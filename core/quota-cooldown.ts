@@ -68,7 +68,8 @@ export type QuotaRecordOp = {
 type StoreOp =
   | ({ type: 'record' } & QuotaRecordOp)
   | { type: 'tombstone'; scopes: string[] | 'all'; clearedAt: number; owner?: string }
-  | { type: 'acquire'; scopes: string[]; owner: string; leaseUntil: number }
+  /** `acquiredAt` is set only on a queued process-local lease, so a replay keeps its original time. */
+  | { type: 'acquire'; scopes: string[]; owner: string; leaseUntil: number; acquiredAt?: number }
   | { type: 'release'; scopes: string[]; owner: string };
 
 export type QuotaAcquireResult =
@@ -89,6 +90,13 @@ const FLUSH_BACKOFF_MS = 1_000;
 /** Windows rename-over-target can fail transiently while another process has the file open (H1). */
 const WIN32_TRANSIENT_WRITE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const WIN32_WRITE_ATTEMPTS = 3;
+/**
+ * `busy`: another holder has the lock (contention, EEXIST until the deadline).
+ * `broken`: the store cannot be written at all (EACCES/EROFS/ENOSPC/… on the
+ * lock, or a failed write after the win32 retries). The two are handled
+ * differently by expiry probes (R-M1).
+ */
+type LockResult = 'ok' | 'busy' | 'broken';
 
 const emptyData = (): QuotaFileData => ({ version: 1, entries: {}, tombstones: {} });
 
@@ -214,10 +222,11 @@ function applyOp(data: QuotaFileData, op: StoreOp, now: number, horizonMs: numbe
         }
         leased.push(scope);
       }
+      const acquiredAt = op.acquiredAt ?? now;
       for (const scope of leased) {
-        Object.assign(data.entries[scope], { probeOwner: op.owner, probeUntil: op.leaseUntil, probeAcquiredAt: now });
+        Object.assign(data.entries[scope], { probeOwner: op.owner, probeUntil: op.leaseUntil, probeAcquiredAt: acquiredAt });
       }
-      return { changed: leased.length > 0, acquire: { ok: true, leased, acquiredAt: now } };
+      return { changed: leased.length > 0, acquire: { ok: true, leased, acquiredAt } };
     }
     case 'release': {
       let changed = false;
@@ -262,8 +271,15 @@ export type QuotaStoreOptions = {
  *
  * Never throws (H1): a quota problem must never disable routing. A failed or
  * contended write queues the op (record / tombstone / release) for replay and
- * keeps it applied in memory; a failed acquire reports a lost probe; failed
- * reads behave as an empty store.
+ * keeps it applied in memory; failed reads behave as an empty store.
+ *
+ * Expiry probes tell contention from a broken store (R-M1): while another
+ * holder has the lock an acquire reports a lost probe (the fallback is used and
+ * the holder's probe decides), but when the store cannot be written at all the
+ * acquire grants a process-local lease. It is applied in memory and queued like
+ * any other op, so single-flight still holds inside this process and an expired
+ * scope is never blocked forever; only cross-process single-flight is lost
+ * while the disk is broken.
  */
 export class QuotaCooldownStore {
   readonly filePath: string;
@@ -273,6 +289,8 @@ export class QuotaCooldownStore {
   private pending: StoreOp[] = [];
   private horizonMs = DEFAULT_QUOTA_MAX_RESET_MS;
   private flushBlockedUntil = 0;
+  /** Whether the last lock/write failure was a broken store rather than contention (R-M1). */
+  private storeBroken = false;
   private sweepStaleLocks = true;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
@@ -356,8 +374,10 @@ export class QuotaCooldownStore {
 
   /**
    * Never throws. A failure before any lease is known to be needed admits the
-   * route without a lease (fail open); a failure while taking or confirming a
-   * lease is reported as a lost probe, so the caller falls through.
+   * route without a lease (fail open). A busy lock while taking the lease is a
+   * lost probe, so the caller falls through; a broken store grants a
+   * process-local lease instead (R-M1). An unexpected exception while taking or
+   * confirming a lease is a lost probe.
    */
   tryAcquire(scopes: string[], owner: string, leaseMs: number): QuotaAcquireResult {
     let leasing = false;
@@ -377,6 +397,8 @@ export class QuotaCooldownStore {
       if (!needsLease) return { ok: true, leased: [], acquiredAt: now };
       leasing = true;
       const result = this.mutate({ type: 'acquire', scopes, owner, leaseUntil: now + leaseMs });
+      // R-M1: a process-local lease (the store is unwritable); re-reading the file confirms nothing.
+      if (result.local && result.acquire) return result.acquire;
       if (result.lockFailed || !result.acquire) return { ok: false, reason: 'quota-probe', scope: scopes[0] };
       const acquire = result.acquire;
       if (!acquire.ok || !acquire.leased.length) return acquire;
@@ -413,16 +435,27 @@ export class QuotaCooldownStore {
 
   /**
    * Applies one op under the lock. Never throws. When the lock is busy or the
-   * write fails, record/tombstone/release are queued (and applied in memory),
-   * and acquire reports `lockFailed`.
+   * store cannot be written, record/tombstone/release are queued (and applied
+   * in memory). An acquire reports `lockFailed` on a busy lock and grants a
+   * queued process-local lease (`local`) on a broken store (R-M1).
    */
-  private mutate(op: StoreOp): { changed: boolean; acquire?: QuotaAcquireResult; lockFailed?: boolean } {
+  private mutate(op: StoreOp): { changed: boolean; acquire?: QuotaAcquireResult; lockFailed?: boolean; local?: boolean } {
     try {
+      // Resolving a process-local lease that never reached the file (R-M1): a release needs no disk
+      // write at all, and a commit tombstone must not replay the lease after it.
+      const owner = op.type === 'release' || op.type === 'tombstone' ? op.owner : undefined;
+      if (owner && this.dropLocalAcquire(owner) && op.type === 'release') {
+        this.applyInMemory(op);
+        return { changed: true };
+      }
       if (this.pending.length && monotonicNow() >= this.flushBlockedUntil) this.flushPending();
       const backingOff = monotonicNow() < this.flushBlockedUntil;
-      if (backingOff || !this.lock()) {
-        if (!backingOff) this.backOff();
-        return this.deferOp(op, backingOff ? 'quota store backing off after a lock/write failure' : 'quota store lock busy');
+      const lock: LockResult = backingOff ? (this.storeBroken ? 'broken' : 'busy') : this.lock();
+      if (lock !== 'ok') {
+        if (!backingOff) this.noteFailure(lock === 'broken');
+        const why = backingOff ? 'quota store backing off after a lock/write failure'
+          : lock === 'broken' ? 'quota store not writable' : 'quota store lock busy';
+        return this.deferOp(op, why, { broken: lock === 'broken' });
       }
       try {
         const fresh = this.readFile();
@@ -433,17 +466,20 @@ export class QuotaCooldownStore {
           try {
             this.writeFile(fresh);
           } catch (error) {
-            this.backOff();
+            this.noteFailure(true);
             this.log(`quota store write failed (${describeError(error)})`);
-            if (op.type === 'acquire') return { changed: false, lockFailed: true };
             // Keep the freshly read state (with this op applied) for local admission.
             this.data = fresh;
             this.signature = statSignature(this.filePath);
-            return this.deferOp(op, 'quota store write failed', false);
+            for (const queued of this.pending) this.applyInMemory(queued);
+            return this.deferOp(op, 'quota store write failed', { broken: true, applied: result });
           }
         }
+        this.storeBroken = false;
         this.data = fresh;
         this.signature = statSignature(this.filePath);
+        // Ops still queued (a flush that lost a race for the lock) stay visible locally.
+        for (const queued of this.pending) this.applyInMemory(queued);
         return result;
       } finally {
         this.unlock();
@@ -451,17 +487,55 @@ export class QuotaCooldownStore {
     } catch (error) {
       this.log(`quota store ${op.type} failed: ${describeError(error)}`);
       if (op.type === 'acquire') return { changed: false, lockFailed: true };
-      return this.deferOp(op, `quota store ${op.type} failed`);
+      return this.deferOp(op, `quota store ${op.type} failed`, { broken: false });
     }
   }
 
-  /** Queues a non-acquire op for replay; acquire is never queued (a lost probe instead). */
-  private deferOp(op: StoreOp, why: string, applyLocally = true): { changed: boolean; lockFailed: true } {
-    if (op.type === 'acquire') return { changed: false, lockFailed: true };
-    this.pending.push(op);
-    if (applyLocally) this.applyInMemory(op);
+  /**
+   * Queues an op for replay. Record/tombstone/release are always queued. An
+   * acquire is queued only as a process-local lease on a broken store (R-M1);
+   * on a busy lock it is a lost probe and nothing is kept.
+   * `applied` is the op's result when it is already applied to `this.data`.
+   */
+  private deferOp(
+    op: StoreOp, why: string, opts: { broken: boolean; applied?: ReturnType<typeof applyOp> },
+  ): { changed: boolean; acquire?: QuotaAcquireResult; lockFailed: true; local?: boolean } {
+    if (op.type === 'acquire') {
+      if (!opts.broken) return { changed: false, lockFailed: true };
+      const result = opts.applied ?? applyOp(this.data, op, this.now(), this.horizonMs);
+      const acquire = result.acquire;
+      if (acquire?.ok && acquire.leased.length) {
+        this.enqueue({ ...op, acquiredAt: acquire.acquiredAt });
+        this.log(`${why}; granted a process-local probe lease for ${acquire.leased.join(', ')}`);
+      }
+      return { changed: result.changed, ...(acquire ? { acquire } : {}), lockFailed: true, local: true };
+    }
+    this.enqueue(op);
+    if (!opts.applied) this.applyInMemory(op);
     this.log(`${why}; queued ${op.type} for replay`);
     return { changed: true, lockFailed: true };
+  }
+
+  /**
+   * Adds an op to the replay queue. A probe commit for a lease still queued as
+   * a local acquire removes that acquire: the lease never reached the file.
+   */
+  private enqueue(op: StoreOp): void {
+    if (op.type === 'tombstone' && op.owner) this.dropLocalAcquire(op.owner);
+    this.pending.push(op);
+  }
+
+  /** Removes a queued process-local lease of `owner`; true when there was one. */
+  private dropLocalAcquire(owner: string): boolean {
+    const index = this.pending.findIndex(queued => queued.type === 'acquire' && queued.owner === owner);
+    if (index < 0) return false;
+    this.pending.splice(index, 1);
+    return true;
+  }
+
+  private noteFailure(broken: boolean): void {
+    this.storeBroken = broken;
+    this.backOff();
   }
 
   private backOff(): void {
@@ -476,8 +550,9 @@ export class QuotaCooldownStore {
   /** Replays queued ops. Ops stay queued until a write succeeds. Never throws. */
   private flushPending(): void {
     try {
-      if (!this.lock()) {
-        this.backOff();
+      const lock = this.lock();
+      if (lock !== 'ok') {
+        this.noteFailure(lock === 'broken');
         return;
       }
       try {
@@ -490,7 +565,7 @@ export class QuotaCooldownStore {
           try {
             this.writeFile(fresh);
           } catch (error) {
-            this.backOff();
+            this.noteFailure(true);
             this.log(`quota store write failed while replaying ${this.pending.length} queued op(s) (${describeError(error)}); kept queued`);
             this.data = fresh;
             this.signature = statSignature(this.filePath);
@@ -498,6 +573,7 @@ export class QuotaCooldownStore {
           }
         }
         this.pending = [];
+        this.storeBroken = false;
         this.data = fresh;
         this.signature = statSignature(this.filePath);
       } finally {
@@ -537,16 +613,21 @@ export class QuotaCooldownStore {
    * `lockTimeoutMs`. A stale lock (older than `staleLockMs`, measured on the
    * lock itself via lstat so a dangling symlink also ages out) is renamed away
    * before re-creating; a failing lstat/rename counts as "lock busy".
+   * Returns `busy` when the deadline passes on contention and `broken` when the
+   * lock cannot be created at all (any open error other than EEXIST, R-M1).
    */
-  private lock(): boolean {
+  private lock(): LockResult {
     const deadline = monotonicNow() + this.lockTimeoutMs;
     let mkdirDone = false;
     while (true) {
       try {
         const fd = fs.openSync(this.lockPath, 'wx', 0o600);
-        try { fs.writeSync(fd, `${process.pid}`); } finally { fs.closeSync(fd); }
+        // The pid is informational; a failed write (ENOSPC) must not leave an orphaned lock behind.
+        try { fs.writeSync(fd, `${process.pid}`); } catch { /* lock is held regardless */ } finally {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
         if (this.sweepStaleLocks) this.removeStaleLockLeftovers();
-        return true;
+        return 'ok';
       } catch (error: any) {
         if (error?.code === 'ENOENT' && !mkdirDone) {
           mkdirDone = true;
@@ -555,10 +636,10 @@ export class QuotaCooldownStore {
         }
         if (error?.code !== 'EEXIST') {
           this.log(`quota store lock failed: ${describeError(error)}`);
-          return false;
+          return 'broken';
         }
       }
-      if (monotonicNow() >= deadline) return false;
+      if (monotonicNow() >= deadline) return 'busy';
       let brokeStale = false;
       try {
         const age = Date.now() - fs.lstatSync(this.lockPath).mtimeMs;

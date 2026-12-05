@@ -1,5 +1,6 @@
 /**
- * Quota store failure handling (issue #13 review: H1, M1, L6, L7, L8, L11).
+ * Quota store failure handling (issue #13 review: H1, M1, L6, L7, L8, L11;
+ * re-review: R-M1 broken store vs contention).
  * A quota-store I/O problem must never throw out of the store, and the lock
  * loop must always honour its deadline.
  */
@@ -9,7 +10,11 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Makes renameSync onto `target` fail with `code` (simulates Windows EPERM/EBUSY or a full disk). */
-const fsFail = vi.hoisted(() => ({ code: null as string | null, target: '', fromLock: '', calls: 0, statCalls: 0, statThrows: 0 }));
+const fsFail = vi.hoisted(() => ({
+  code: null as string | null, target: '', fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
+  /** Makes openSync of the lock file fail with this code (EACCES/EROFS/ENOSPC: an unwritable store, R-M1). */
+  lockOpenCode: null as string | null, lockPath: '', lockOpens: 0,
+}));
 vi.mock('node:fs', async (importOriginal) => {
   const real: any = await importOriginal();
   const renameSync = (from: any, to: any) => {
@@ -18,6 +23,13 @@ vi.mock('node:fs', async (importOriginal) => {
       throw Object.assign(new Error(`${fsFail.code}: simulated rename failure, rename '${from}' -> '${to}'`), { code: fsFail.code });
     }
     return real.renameSync(from, to);
+  };
+  const openSync = (p: any, ...rest: any[]) => {
+    if (fsFail.lockPath && String(p) === fsFail.lockPath) {
+      fsFail.lockOpens++;
+      if (fsFail.lockOpenCode) throw Object.assign(new Error(`${fsFail.lockOpenCode}: simulated open failure '${p}'`), { code: fsFail.lockOpenCode });
+    }
+    return real.openSync(p, ...rest);
   };
   const statSync = (p: any, opts?: any) => {
     fsFail.statCalls++;
@@ -28,7 +40,7 @@ vi.mock('node:fs', async (importOriginal) => {
       throw error;
     }
   };
-  const mocked = { ...real, renameSync, statSync };
+  const mocked = { ...real, renameSync, statSync, openSync };
   return { ...mocked, default: mocked };
 });
 
@@ -50,10 +62,15 @@ beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-router-quota-fail-'));
   file = path.join(dir, 'pi-router', 'quota-cooldowns.json');
   clock = T0;
-  Object.assign(fsFail, { code: null, target: file, fromLock: '', calls: 0, statCalls: 0, statThrows: 0 });
+  Object.assign(fsFail, {
+    code: null, target: file, fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
+    lockOpenCode: null, lockPath: `${file}.lock`, lockOpens: 0,
+  });
 });
 afterEach(() => {
   fsFail.code = null;
+  fsFail.lockOpenCode = null;
+  try { fs.chmodSync(path.join(dir, 'pi-router'), 0o700); } catch { /* not created */ }
   __resetQuotaStoresForTest();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -81,18 +98,26 @@ describe('store write failures never throw (H1)', () => {
       expect(newStore().scopeState('s').state).toBe('active');
     });
 
-    it(`${code} on rename during acquire: a lost probe, never an exception, and no lease is kept`, () => {
+    it(`${code} on rename during acquire: a process-local lease, never an exception (R-M1)`, () => {
       const a = newStore({ flushBackoffMs: 0 });
       a.record(rec('s', T0 + H));
       clock = T0 + 2 * H;
       fsFail.code = code;
       let result: any;
       expect(() => { result = a.tryAcquire(['s'], 'me', 60_000); }).not.toThrow();
-      expect(result).toEqual({ ok: false, reason: 'quota-probe', scope: 's' });
+      expect(result).toEqual({ ok: true, leased: ['s'], acquiredAt: clock });
+      // Single-flight still holds inside this process; the file has no lease.
+      expect(a.scopeState('s')).toMatchObject({ state: 'expired', probing: true });
+      expect(a.tryAcquire(['s'], 'other', 60_000)).toEqual({ ok: false, reason: 'quota-probe', scope: 's' });
+      expect(newStore().scopeState('s')).toMatchObject({ state: 'expired', probing: false });
+      expect(a.pendingOps).toBe(1);
+      // A lost probe releases the local lease; the queued acquire is dropped, nothing to replay.
+      a.release(['s'], 'me');
       expect(a.pendingOps).toBe(0);
       expect(a.scopeState('s')).toMatchObject({ state: 'expired', probing: false });
       fsFail.code = null;
-      expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+      expect(a.tryAcquire(['s'], 'me2', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+      expect(newStore().scopeState('s')).toMatchObject({ state: 'expired', probing: true });
     });
   }
 
@@ -160,6 +185,86 @@ describe('store write failures never throw (H1)', () => {
     expect(a.pendingOps).toBe(2);
     expect(a.scopeState('t').state).toBe('active');
     expect(fs.existsSync(file)).toBe(false);
+  });
+});
+
+describe('a persistently unwritable store never blocks an expired scope forever (R-M1)', () => {
+  const unwritableDir = () => {
+    fs.chmodSync(path.dirname(file), 0o500);
+    // Root ignores directory modes; the open mock gives the same EACCES there.
+    if (process.getuid?.() === 0) fsFail.lockOpenCode = 'EACCES';
+  };
+
+  it('read-only directory past expiry: the probe is admitted with a local lease, and its commit clears the scope', () => {
+    const a = newStore({ flushBackoffMs: 0 });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    unwritableDir();
+    a.record(rec('account:x', T0 + 60_000));
+    expect(a.scopeState('account:x').state).toBe('active');
+    expect(a.tryAcquire(['account:x'], 'early', 60_000)).toEqual({ ok: false, reason: 'quota', scope: 'account:x' });
+    for (const later of [2 * 60_000, DAY, 30 * DAY]) {
+      clock = T0 + later;
+      const lease = a.tryAcquire(['account:x'], `probe-${later}`, 60_000);
+      expect(lease).toMatchObject({ ok: true, leased: ['account:x'] });
+      // While the probe runs, other requests in this process keep using the fallback.
+      expect(a.tryAcquire(['account:x'], 'concurrent', 60_000)).toMatchObject({ ok: false, reason: 'quota-probe' });
+      a.release(['account:x'], `probe-${later}`); // e.g. an aborted probe
+    }
+    const lease = a.tryAcquire(['account:x'], 'winner', 60_000) as any;
+    expect(lease.ok).toBe(true);
+    a.tombstone(['account:x'], lease.acquiredAt, 'winner');
+    expect(a.scopeState('account:x').state).toBe('absent');
+    expect(a.tryAcquire(['account:x'], 'next', 60_000)).toMatchObject({ ok: true, leased: [] });
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it('a directory that becomes read-only after the record was written behaves the same', () => {
+    const a = newStore({ flushBackoffMs: 0 });
+    a.record(rec('account:x', T0 + 60_000));
+    expect(fs.existsSync(file)).toBe(true);
+    unwritableDir();
+    clock = T0 + DAY;
+    expect(a.tryAcquire(['account:x'], 'p', 60_000)).toMatchObject({ ok: true, leased: ['account:x'] });
+    expect(fs.existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  for (const code of ['EACCES', 'EROFS', 'ENOSPC']) {
+    it(`${code} creating the lock past expiry: probe admitted; recovered writes replay lease + commit`, () => {
+      const a = newStore({ flushBackoffMs: 0 });
+      a.record(rec('account:x', T0 + 60_000));
+      clock = T0 + 10 * 60_000;
+      fsFail.lockOpenCode = code;
+      const lease = a.tryAcquire(['account:x'], 'p', 60_000) as any;
+      expect(lease).toMatchObject({ ok: true, leased: ['account:x'] });
+      a.tombstone(['account:x'], lease.acquiredAt, 'p');
+      expect(a.scopeState('account:x').state).toBe('absent');
+      expect(newStore().scopeState('account:x').state).toBe('expired');
+      fsFail.lockOpenCode = null;
+      a.refresh();
+      expect(a.pendingOps).toBe(0);
+      expect(newStore().scopeState('account:x').state).toBe('absent');
+    });
+  }
+
+  it('contention stays a lost probe: a busy lock never grants a local lease', () => {
+    const a = newStore({ lockTimeoutMs: 20, flushBackoffMs: 0 });
+    a.record(rec('s', T0 + H));
+    clock = T0 + 2 * H;
+    fs.writeFileSync(a.lockPath, 'held by another process');
+    expect(a.tryAcquire(['s'], 'me', 60_000)).toEqual({ ok: false, reason: 'quota-probe', scope: 's' });
+    expect(a.pendingOps).toBe(0);
+    expect(a.scopeState('s')).toMatchObject({ state: 'expired', probing: false });
+  });
+
+  it('inside the backoff after a broken-store failure the local lease is granted without touching the lock', () => {
+    const a = newStore({ flushBackoffMs: 60_000 });
+    a.record(rec('s', T0 + H));
+    clock = T0 + 2 * H;
+    fsFail.lockOpenCode = 'EACCES';
+    a.record(rec('other', T0 + 3 * H)); // fails: broken store, backoff starts
+    fsFail.lockOpens = 0;
+    expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+    expect(fsFail.lockOpens).toBe(0);
   });
 });
 

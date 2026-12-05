@@ -33,8 +33,11 @@ const {
 } = __internalQuotaTestHooks;
 import { QuotaCooldownStore, __resetQuotaStoresForTest } from '../core/quota-cooldown.js';
 
-/** H1: makes renameSync onto the quota file fail (Windows EPERM/EBUSY, a full disk). Off by default. */
-const fsFail = vi.hoisted(() => ({ code: null as string | null }));
+/**
+ * H1: makes renameSync onto the quota file fail (Windows EPERM/EBUSY, a full disk).
+ * R-M1: `lockCode` makes creating the quota lock file fail (EACCES/EROFS/ENOSPC). Off by default.
+ */
+const fsFail = vi.hoisted(() => ({ code: null as string | null, lockCode: null as string | null }));
 vi.mock('node:fs', async (importOriginal) => {
   const real: any = await importOriginal();
   const renameSync = (from: any, to: any) => {
@@ -43,7 +46,13 @@ vi.mock('node:fs', async (importOriginal) => {
     }
     return real.renameSync(from, to);
   };
-  const mocked = { ...real, renameSync };
+  const openSync = (p: any, ...rest: any[]) => {
+    if (fsFail.lockCode && String(p).endsWith('quota-cooldowns.json.lock')) {
+      throw Object.assign(new Error(`${fsFail.lockCode}: simulated lock open failure`), { code: fsFail.lockCode });
+    }
+    return real.openSync(p, ...rest);
+  };
+  const mocked = { ...real, renameSync, openSync };
   return { ...mocked, default: mocked };
 });
 
@@ -147,6 +156,7 @@ beforeEach(() => {
 
 afterEach(() => {
   fsFail.code = null;
+  fsFail.lockCode = null;
   vi.useRealTimers();
   __testResetInternalState();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -620,19 +630,48 @@ describe('quota store failures never fail routing (H1)', () => {
   };
 
   for (const code of ['EPERM', 'ENOSPC']) {
-    it(`${code} on rename during probe acquire falls through to the fallback and releases the half-open slot`, async () => {
+    it(`${code} on rename during probe acquire: the expired primary is still probed (local lease, R-M1)`, async () => {
       const config = baseConfig({ sticky: false });
       __testRunWithRouterState(state, expired);
-      state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 } as any);
       fsFail.code = code;
       const events = await request(config, 'expert');
       expect(lastText(events)).toBe('ok');
-      expect(calls).toEqual(['openai-codex/gpt-5']);
-      expect(state.circuitBreaker.circuits.get(ROUTE)).toMatchObject({ state: 'open', halfOpenInFlight: false });
-      expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
-      // Recovery once writes work again (after the store's short backoff) is covered in quota-store-failures.test.ts.
+      expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+      // The successful probe resolves the scope in this process even though nothing could be written.
+      expect(store().scopeState(ACCOUNT).state).toBe('absent');
+      expect(new QuotaCooldownStore(store().filePath).scopeState(ACCOUNT).state).toBe('expired');
+      calls = [];
+      await request(config, 'heavy');
+      expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
     });
   }
+
+  for (const code of ['EACCES', 'EROFS', 'ENOSPC']) {
+    it(`${code} creating the lock (unwritable store) past expiry: the route is attempted, not blocked forever (R-M1)`, async () => {
+      const config = baseConfig({ sticky: false });
+      __testRunWithRouterState(state, expired);
+      fsFail.lockCode = code;
+      vi.setSystemTime(T0 + 30 * DAY); // far past the reset and the 8-day horizon
+      const events = await request(config, 'expert');
+      expect(lastText(events)).toBe('ok');
+      expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+      expect(store().scopeState(ACCOUNT).state).toBe('absent');
+    });
+  }
+
+  it('a busy lock (contention) during probe acquire still falls through and releases the half-open slot', async () => {
+    const config = baseConfig({ sticky: false });
+    __testRunWithRouterState(state, expired);
+    state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 } as any);
+    const s = store();
+    fs.writeFileSync(s.lockPath, 'held by another process');
+    const events = await request(config, 'expert');
+    expect(lastText(events)).toBe('ok');
+    expect(calls).toEqual(['openai-codex/gpt-5']);
+    expect(state.circuitBreaker.circuits.get(ROUTE)).toMatchObject({ state: 'open', halfOpenInFlight: false });
+    expect(s.scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: false });
+    fs.unlinkSync(s.lockPath);
+  });
 
   it('a failing flush of a queued op during admission does not abort the request (P1b)', async () => {
     const config = baseConfig({ sticky: false });
