@@ -171,6 +171,26 @@ describe('store write failures never throw (H1)', () => {
     expect(newStore().scopeState('s').state).toBe('absent');
   });
 
+  it('a failed write keeps older queued ops ahead of the current op in memory (N1)', () => {
+    const a = newStore({ flushBackoffMs: 0, lockTimeoutMs: 5 });
+    a.record(rec('s', T0 + H));
+    fs.writeFileSync(a.lockPath, 'busy');
+    a.record(rec('t', T0 + H)); // queued behind a busy lock
+    expect(a.pendingOps).toBe(1);
+    fs.unlinkSync(a.lockPath);
+    fsFail.code = 'ENOSPC';
+    clock += 1_000;
+    a.tombstone('all'); // newer than the queued record, but its write fails too
+    expect(a.scopeState('s', clock, false).state).toBe('absent');
+    expect(a.scopeState('t', clock, false).state).toBe('absent');
+    expect(a.pendingOps).toBe(2);
+    fsFail.code = null;
+    a.refresh();
+    expect(a.pendingOps).toBe(0);
+    expect(newStore().scopeState('t').state).toBe('absent');
+    expect(newStore().scopeState('s').state).toBe('absent');
+  });
+
   it('retries a transient rename failure on win32 a few times (H1, optional)', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { value: 'win32' });

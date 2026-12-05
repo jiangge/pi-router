@@ -471,6 +471,8 @@ export class QuotaCooldownStore {
       try {
         const fresh = this.readFile();
         const now = this.now();
+        // Queued ops are older than `op`; if the write fails, they must precede it in memory (N1).
+        const beforeOp = this.pending.length ? structuredClone(fresh) : undefined;
         const result = applyOp(fresh, op, now, this.horizonMs);
         const collected = gc(fresh, now, this.horizonMs);
         if (result.changed || collected) {
@@ -479,11 +481,17 @@ export class QuotaCooldownStore {
           } catch (error) {
             this.noteFailure(true);
             this.log(`quota store write failed (${describeError(error)})`);
-            // Keep the freshly read state (with this op applied) for local admission.
-            this.data = fresh;
+            // Keep the freshly read state for local admission: queued ops first, then this op.
             this.signature = statSignature(this.filePath);
-            for (const queued of this.pending) this.applyInMemory(queued);
-            return this.deferOp(op, 'quota store write failed', { broken: true, applied: result });
+            let applied = result;
+            if (beforeOp) {
+              this.data = beforeOp;
+              for (const queued of this.pending) this.applyInMemory(queued);
+              applied = applyOp(this.data, op, now, this.horizonMs);
+            } else {
+              this.data = fresh;
+            }
+            return this.deferOp(op, 'quota store write failed', { broken: true, applied });
           }
         }
         this.storeBroken = false;
