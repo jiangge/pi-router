@@ -524,7 +524,9 @@ export class QuotaCooldownStore {
    * Adds an op to the replay queue, coalescing per scope and keeping the queue
    * bounded (R-L2):
    * - a record already expired is a no-op and is not queued; a record for a
-   *   scope whose last queued op is a record for it keeps only the longer one;
+   *   scope whose last queued op is a record for it is merged only when one of
+   *   the two dominates the other (until and observedAt both >=, same capMs),
+   *   otherwise both are kept (R3-L1);
    * - a release (or a probe commit) for a lease still queued as a local acquire
    *   removes that acquire: the lease never reached the file, so the release
    *   needs no replay; an identical queued release is not queued twice;
@@ -548,10 +550,11 @@ export class QuotaCooldownStore {
         if (!(op.until > now)) return;
         const index = lastIndexTouching(op.scope);
         const queued = index >= 0 ? this.pending[index] : undefined;
-        if (queued?.type === 'record') {
-          // Records keep max(until) anyway; the shorter one adds nothing.
-          if (op.until >= queued.until) this.pending[index] = op;
-          return;
+        if (queued?.type === 'record' && queued.capMs === op.capMs) {
+          // A record survives a foreign tombstone by observedAt and wins by until, so one record
+          // makes the other redundant only when it is at least as late on both (R3-L1).
+          if (op.until >= queued.until && op.observedAt >= queued.observedAt) { this.pending[index] = op; return; }
+          if (queued.until >= op.until && queued.observedAt >= op.observedAt) return;
         }
         break;
       }

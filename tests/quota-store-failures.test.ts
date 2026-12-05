@@ -329,6 +329,40 @@ describe('replay queue is bounded and coalesced (R-L2)', () => {
     expect(a.scopeState('s').state).toBe('active');
   });
 
+  it('a newer but shorter record is not coalesced away: it survives a foreign tombstone between the two (R3-L1)', () => {
+    const a = newStore({ flushBackoffMs: 0, lockTimeoutMs: 5 });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    a.record(rec('s', T0 + 5 * H)); // R1: observed T0, long
+    clock = T0 + 10 * 60_000;
+    a.record(rec('s', T0 + 30 * 60_000)); // R2: observed T0+10m, shorter
+    expect(a.pendingOps).toBe(2);
+    fs.unlinkSync(a.lockPath);
+    // Another process commits a probe at T0+5m, between the two observations.
+    newStore().tombstone(['s'], T0 + 5 * 60_000);
+    a.refresh();
+    expect(a.pendingOps).toBe(0);
+    expect(newStore().scopeState('s')).toMatchObject({ state: 'active', until: T0 + 30 * 60_000 });
+    expect(a.scopeState('s')).toMatchObject({ state: 'active', until: T0 + 30 * 60_000 });
+  });
+
+  it('records merge only when one dominates on until and observedAt with the same cap (R3-L1)', () => {
+    const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5 });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(a.lockPath, 'busy');
+    const queued = () => (a as any).pending.map((op: any) => [op.until - T0, op.observedAt - T0, op.capMs]);
+    a.record(rec('s', T0 + H));
+    clock = T0 + 1_000;
+    a.record(rec('s', T0 + 2 * H)); // newer and longer: replaces
+    expect(queued()).toEqual([[2 * H, 1_000, 8 * DAY]]);
+    a.record(rec('s', T0 + H, { observedAt: T0 })); // older and shorter: dropped
+    expect(queued()).toEqual([[2 * H, 1_000, 8 * DAY]]);
+    a.record(rec('s', T0 + 3 * H, { observedAt: T0 })); // older but longer: kept beside it
+    expect(queued()).toEqual([[2 * H, 1_000, 8 * DAY], [3 * H, 0, 8 * DAY]]);
+    a.record(rec('s', T0 + 4 * H, { observedAt: T0 + 2_000, capMs: DAY })); // dominates but another cap: kept
+    expect(a.pendingOps).toBe(3);
+  });
+
   it(`never holds more than ${MAX_PENDING_OPS} ops, dropping expired ones first`, () => {
     const logs: string[] = [];
     const a = newStore({ flushBackoffMs: 60_000, lockTimeoutMs: 5, log: (m: string) => logs.push(m) });
