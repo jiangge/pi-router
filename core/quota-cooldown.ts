@@ -90,6 +90,13 @@ const FLUSH_BACKOFF_MS = 1_000;
 /** Windows rename-over-target can fail transiently while another process has the file open (H1). */
 const WIN32_TRANSIENT_WRITE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const WIN32_WRITE_ATTEMPTS = 3;
+/**
+ * On win32, creating the lock file fails with EPERM (or EBUSY) while the old
+ * lock is delete-pending (its holder just unlinked it while a waiter's lstat or
+ * an AV/indexer still has a handle open). That is contention, not a broken
+ * store, so it is retried like EEXIST until the lock deadline (R3-L2).
+ */
+const WIN32_TRANSIENT_LOCK_CODES = new Set(['EPERM', 'EBUSY']);
 /** Upper bound on ops queued while the store cannot be written (R-L2). */
 export const MAX_PENDING_OPS = 256;
 
@@ -672,7 +679,9 @@ export class QuotaCooldownStore {
    * lock itself via lstat so a dangling symlink also ages out) is renamed away
    * before re-creating; a failing lstat/rename counts as "lock busy".
    * Returns `busy` when the deadline passes on contention and `broken` when the
-   * lock cannot be created at all (any open error other than EEXIST, R-M1).
+   * lock cannot be created at all (any open error other than EEXIST, R-M1). On
+   * win32, EPERM/EBUSY from the open count as contention and are retried; they
+   * give `broken` only if they persist up to the deadline (R3-L2).
    */
   private lock(): LockResult {
     const deadline = monotonicNow() + this.lockTimeoutMs;
@@ -690,6 +699,14 @@ export class QuotaCooldownStore {
         if (error?.code === 'ENOENT' && !mkdirDone) {
           mkdirDone = true;
           try { fs.mkdirSync(path.dirname(this.lockPath), { recursive: true, mode: 0o700 }); } catch { /* retried below */ }
+          continue;
+        }
+        if (process.platform === 'win32' && WIN32_TRANSIENT_LOCK_CODES.has(error?.code)) {
+          if (monotonicNow() >= deadline) {
+            this.log(`quota store lock failed until the deadline: ${describeError(error)}`);
+            return 'broken';
+          }
+          sleepSync(5);
           continue;
         }
         if (error?.code !== 'EEXIST') {

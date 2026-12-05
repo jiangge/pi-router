@@ -366,7 +366,9 @@ next request → one probe to Claude (others keep using Codex meanwhile)
     writable again. At most 256 operations are queued (one per scope where
     possible); anything still queued is lost when the process exits.
   - While another process holds the lock, an expiry probe counts as "probe in
-    progress" and the fallback is used; the lock holder's probe decides.
+    progress" and the fallback is used; the lock holder's probe decides. On
+    Windows, `EPERM`/`EBUSY` while creating the lock file (an old lock still
+    being deleted) is treated the same way and retried until the lock timeout.
   - While the store cannot be written at all, the expiry probe is still sent,
     with a lease kept in memory: only one request per scope probes in this
     process, but other processes do not see the lease, so each may send its

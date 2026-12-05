@@ -14,6 +14,8 @@ const fsFail = vi.hoisted(() => ({
   code: null as string | null, target: '', fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
   /** Makes openSync of the lock file fail with this code (EACCES/EROFS/ENOSPC: an unwritable store, R-M1). */
   lockOpenCode: null as string | null, lockPath: '', lockOpens: 0,
+  /** When > 0, lockOpenCode fails only this many more opens, then clears (a transient win32 error, R3-L2). */
+  lockOpenFailures: 0,
   /** Replaces statSync of the quota file with fixed stats (FAT/exFAT: ino 0, coarse mtime; R-L3). */
   fakeStat: null as null | { ino: number; mtimeMs: number; ctimeMs: number; size: number },
   reads: 0,
@@ -30,6 +32,11 @@ vi.mock('node:fs', async (importOriginal) => {
   const openSync = (p: any, ...rest: any[]) => {
     if (fsFail.lockPath && String(p) === fsFail.lockPath) {
       fsFail.lockOpens++;
+      if (fsFail.lockOpenCode && fsFail.lockOpenFailures > 0 && --fsFail.lockOpenFailures === 0) {
+        const code = fsFail.lockOpenCode;
+        fsFail.lockOpenCode = null;
+        throw Object.assign(new Error(`${code}: simulated open failure '${p}'`), { code });
+      }
       if (fsFail.lockOpenCode) throw Object.assign(new Error(`${fsFail.lockOpenCode}: simulated open failure '${p}'`), { code: fsFail.lockOpenCode });
     }
     return real.openSync(p, ...rest);
@@ -72,7 +79,7 @@ beforeEach(() => {
   clock = T0;
   Object.assign(fsFail, {
     code: null, target: file, fromLock: '', calls: 0, statCalls: 0, statThrows: 0,
-    lockOpenCode: null, lockPath: `${file}.lock`, lockOpens: 0, fakeStat: null, reads: 0,
+    lockOpenCode: null, lockPath: `${file}.lock`, lockOpens: 0, lockOpenFailures: 0, fakeStat: null, reads: 0,
   });
 });
 afterEach(() => {
@@ -274,6 +281,62 @@ describe('a persistently unwritable store never blocks an expired scope forever 
     fsFail.lockOpens = 0;
     expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
     expect(fsFail.lockOpens).toBe(0);
+  });
+});
+
+describe('win32 EPERM/EBUSY creating the lock file is contention, not a broken store (R3-L2)', () => {
+  const asWin32 = (fn: () => void) => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try { fn(); } finally { Object.defineProperty(process, 'platform', platform); }
+  };
+  const expiredScope = (extra: any = {}) => {
+    const a = newStore({ flushBackoffMs: 0, ...extra });
+    a.record(rec('s', T0 + H));
+    clock = T0 + 2 * H;
+    fsFail.lockOpens = 0;
+    return a;
+  };
+
+  for (const code of ['EPERM', 'EBUSY']) {
+    it(`${code} that clears before the deadline: retried, and the lease is written to the file`, () => {
+      const a = expiredScope({ lockTimeoutMs: 1_000 });
+      fsFail.lockOpenCode = code;
+      fsFail.lockOpenFailures = 3;
+      asWin32(() => expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] }));
+      expect(fsFail.lockOpens).toBeGreaterThanOrEqual(4);
+      expect(a.pendingOps).toBe(0);
+      // The lease reached the file, so another process sees the probe in progress.
+      expect(newStore().tryAcquire(['s'], 'other', 60_000)).toMatchObject({ ok: false, reason: 'quota-probe' });
+    });
+
+    it(`${code} that persists to the deadline: broken store, process-local lease`, () => {
+      const a = expiredScope({ lockTimeoutMs: 30 });
+      fsFail.lockOpenCode = code;
+      const started = Date.now();
+      asWin32(() => expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] }));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(25);
+      expect(fsFail.lockOpens).toBeGreaterThan(1);
+      expect(a.pendingOps).toBe(1);
+    });
+  }
+
+  it('EPERM then a held lock (EEXIST) to the deadline: busy, a lost probe without a local lease', () => {
+    const a = expiredScope({ lockTimeoutMs: 30 });
+    fs.writeFileSync(a.lockPath, 'held by another process');
+    fsFail.lockOpenCode = 'EPERM';
+    fsFail.lockOpenFailures = 2;
+    asWin32(() => expect(a.tryAcquire(['s'], 'me', 60_000)).toEqual({ ok: false, reason: 'quota-probe', scope: 's' }));
+    expect(fsFail.lockOpens).toBeGreaterThan(2);
+    expect(a.pendingOps).toBe(0);
+  });
+
+  it('elsewhere EPERM on the lock open is still a broken store at once', () => {
+    const a = expiredScope({ lockTimeoutMs: 1_000 });
+    fsFail.lockOpenCode = 'EPERM';
+    expect(a.tryAcquire(['s'], 'me', 60_000)).toMatchObject({ ok: true, leased: ['s'] });
+    expect(fsFail.lockOpens).toBe(1);
+    expect(a.pendingOps).toBe(1);
   });
 });
 

@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement.
 - Health probes and AI summary model selection skip quota-blocked accounts.
 - A plain `Retry-After` model cooldown needs no single-flight probe once it has passed.
-- Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`, a read-only or permission-denied config dir) never fail a request: the store keeps the operation in memory and retries it later (at most 256 queued operations, coalesced per scope), and routing fails open. While another process holds the lock an expiry probe falls back; while the store cannot be written at all the probe is still sent under a process-local lease, so an expired quota is never blocked indefinitely.
+- Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`, a read-only or permission-denied config dir) never fail a request: the store keeps the operation in memory and retries it later (at most 256 queued operations, coalesced per scope), and routing fails open. While another process holds the lock an expiry probe falls back (on Windows, `EPERM`/`EBUSY` creating the lock file counts as a held lock and is retried until the lock timeout); while the store cannot be written at all the probe is still sent under a process-local lease, so an expired quota is never blocked indefinitely.
 
 ### Fixed
 
