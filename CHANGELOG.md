@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Upgrade note:** quota cooldowns are on by default. Set `"quota": { "enabled": false }` in `pi-router.json` to opt out (quota-class failures then use the alias cooldown and count toward the circuit breaker and health exactly as before). Inspect cooldowns with `/router quota` and lift one early with `/router quota clear <scope>` or `/router quota clear all` (every pi process sees the clear).
+
 ### Added
 
 - Quota-aware, account-scoped cooldowns (#13). A provider quota rejection now cools down the whole account (`account:<label>` or `account:provider:<provider>`), a Claude model family (`…/family:opus|sonnet`) or a single model (`model:<provider>#<model>`) until the provider-reported reset, instead of every router alias paying its own fixed 300 s cooldown. Resets come from `anthropic-ratelimit-unified-*` headers observed through a per-call `onResponse` wrapper (pi-claude-bridge and native Anthropic), Codex's relative `Try again in ~N min` hint, or `Retry-After` (model scope, with `failoverBudget.respectRetryAfter`). Cooldowns are shared across aliases, router sessions and processes (interactive pi and pi-proxy-gateway) through `<agentDir>/pi-router/quota-cooldowns.json` and survive restarts.
@@ -17,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - pi-claude-bridge `Claude quota exceeded` and Codex / Claude Code usage-limit messages are classified as `quota-exhausted` (previously `rate-limit` / `unknown`). Without reset metadata the existing alias-scoped fixed cooldown is kept, except that a bridge message naming its window, or a Codex usage-limit code, applies that fixed cooldown at the account/family scope.
-- Quota-exhausted failures no longer count toward the circuit breaker or route health (a half-open probe slot is released instead), so a route comes back promptly at its reset.
+- A quota-exhausted failure that an active quota scope now covers no longer counts toward the circuit breaker or route health (a half-open probe slot is released instead), so a route comes back promptly at its reset. Every other failure counts as before, including quota-class failures with `quota.enabled=false` and failures without reset metadata (OpenAI `insufficient_quota`).
 - An alias cooldown set by a quota failure never outlives the quota scope's reset.
-- `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement.
+- `/router reset` (all) also clears quota cooldowns; `/router reset <model>` drops that model's quota displacement and clears the quota scopes that block its routes (shared scopes, so every alias on them and every process sees the clear). `/router reset auto` leaves quota scopes alone.
 - Health probes and AI summary model selection skip quota-blocked accounts.
 - A plain `Retry-After` model cooldown needs no single-flight probe once it has passed.
 - Quota store I/O errors (e.g. Windows `EPERM`/`EBUSY` on rename, `ENOSPC`, a read-only or permission-denied config dir) never fail a request: the store keeps the operation in memory and retries it later (at most 256 queued operations, coalesced per scope), and routing fails open. While another process holds the lock an expiry probe falls back (on Windows, `EPERM`/`EBUSY` creating the lock file counts as a held lock and is retried until the lock timeout); while the store cannot be written at all the probe is still sent under a process-local lease, so an expired quota is never blocked indefinitely.
@@ -27,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Numeric `Retry-After` values were never parsed as seconds: the regex matched a literal backslash and the value fell through to `Date.parse`, which reads `"3600"` as the year 3600 and produced a 24 h cooldown. Pure numbers are now seconds; HTTP-dates and `retry-after-ms` are supported.
-- Streaming failures now recover `Retry-After` from the provider response (stream error events carry no headers).
+- Streaming failures now recover `Retry-After` from the provider response (stream error events carry no headers). Only the latest HTTP response counts (a 429 the SDK retried successfully is cleared by the later success), and the recovered value applies only when the failure itself is a rate limit (429 status or rate-limit text); timeouts, connection errors and overloads keep their normal cooldowns.
 
 ### Internal
 
@@ -38,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first in-flight request that hits a rejection still fails over; in function-calling turns the bridge may hold a post-response rejection until the next call (at most one failed continuation per account).
 - Codex's default WebSocket transport never calls `onResponse`, so Codex resets are best-effort from the error text. pi-ai's WebSocket error text (`Codex error: The usage limit has been reached`) carries no code or reset; it is recognised only with the `Codex error:` prefix and applies the fixed cooldown at the account scope. The same sentence from other providers is not a quota signal, and any other WebSocket wording falls back to the alias cooldown.
 - `/router quota clear` lifts shared quota scopes in every process, but only clears the current process's in-memory alias cooldowns.
+- Quota store mutations (rejections, expiry probes, clears) wait synchronously for the store's file lock on the main thread, for at most 150 ms; normal requests never take the lock.
 - Quota operations that could not be written yet are lost if the process exits before the store is writable again; while the store is unwritable, single-flight expiry probes hold only within one process.
 - On Windows the quota file's POSIX modes (0600/0700) have no effect.
 - `max(until)` per scope never shortens an entry early; use `/router quota clear`. Resets beyond `maxResetMs` are truncated.

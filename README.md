@@ -225,8 +225,8 @@ Shortcuts:
 /router sticky clear     # Clear all sticky records (re-route from beginning)
 /router sticky clear <m> # Clear sticky record for a specific model
 /router reset            # Reset routing pointer to chain index 0 (sticky + active channel + cooldowns + circuits + failures + quota cooldowns)
-/router reset auto       # Same, scoped to the auto chain
-/router reset <m>        # Same, scoped to one model (persists across /reload)
+/router reset auto       # Same, scoped to the auto chain (quota cooldowns are kept)
+/router reset <m>        # Same, scoped to one model (persists across /reload); also lifts the quota scopes blocking that model
 ```
 
 ### Management
@@ -321,6 +321,13 @@ Failure -> open again
 
 ### Quota Cooldowns
 
+> **Upgrading:** quota cooldowns are **on by default**. To opt out, set
+> `"quota": { "enabled": false }` in `pi-router.json` (routing then behaves as
+> before: quota-class failures use the alias cooldown and count toward the
+> circuit breaker and health). To lift a cooldown you think is wrong, run
+> `/router quota` to see it and `/router quota clear <scope>` (or
+> `/router quota clear all`) to remove it in every pi process.
+
 Provider quotas belong to an account or a model family, not to a router alias.
 When `router/expert`, `router/heavy` and `router/normal` all prefer the same
 Claude subscription, one quota rejection now cools down all of them at once,
@@ -343,7 +350,10 @@ next request → one probe to Claude (others keep using Codex meanwhile)
   full plan window (5h reset but 7d still full blocks until the 7d reset).
   Codex's relative `Try again in ~N min` text is also used. A plain HTTP 429 +
   `Retry-After` becomes a model-scoped cooldown when
-  `failoverBudget.respectRetryAfter` is on. The bridge's absolute
+  `failoverBudget.respectRetryAfter` is on. Only the latest response counts
+  (a 429 the SDK retried successfully is forgotten), and only a failure that is
+  itself a rate limit (429 / rate-limit text) uses it: a timeout or connection
+  error keeps its normal short cooldown. The bridge's absolute
   `resets 10:00:00` text has no date or zone and is never parsed.
 - **Scopes.** `account:<label>` (a configured label) or
   `account:provider:<provider>` for 5h / 7d / overage windows;
@@ -386,7 +396,16 @@ next request → one probe to Claude (others keep using Codex meanwhile)
   autonomous loops).
 - A plain `Retry-After` cooldown is a transient rate limit: once it passes the
   model is used again directly, without the single-probe step.
-- Quota failures do not count toward the circuit breaker or route health.
+- A quota failure that an active quota scope now covers does not count toward
+  the circuit breaker or route health (the route returns at the reset). Any
+  other failure counts as before, including quota-class errors with
+  `quota.enabled=false` and errors without reset metadata such as OpenAI
+  `insufficient_quota` (it keeps the alias cooldown and opens the circuit after
+  repeated failures).
+- `/router reset` (all) clears every quota scope; `/router reset <model>`
+  clears the quota scopes that block that model's routes. Scopes are shared, so
+  this lifts them for every alias on the same account/family and in every pi
+  process. `/router reset auto` leaves quota scopes alone.
 - Health probes and summary generation skip quota-blocked accounts.
 
 Configure it with the optional top-level `quota` block (all fields optional):
@@ -448,6 +467,11 @@ progress").
   per-alias cooldowns it also removes live in memory, so only the current
   process's are cleared; other processes keep theirs for at most
   `failover.cooldownMs`.
+- Quota store writes take a file lock with a short synchronous wait (at most
+  150 ms) on the main thread. This happens only when quota state changes
+  (a quota rejection, an expiry probe, a clear or reset), never on a normal
+  request, but under contention between processes it can briefly stall the
+  TUI or other streams.
 
 ### Context Transfer
 

@@ -182,8 +182,8 @@ pi-router 会：
 /router sticky clear     # 清除所有粘性记录（从头开始路由）
 /router sticky clear <m> # 清除指定模型的粘性记录
 /router reset            # 重置路由指针到链条 index 0（粘性 + 活动通道 + 冷却 + 熔断 + 失败历史 + 配额冷却）
-/router reset auto       # 同上，作用于 auto 链
-/router reset <m>        # 同上，作用于单个模型（重载后依然生效）
+/router reset auto       # 同上，作用于 auto 链（保留配额冷却）
+/router reset <m>        # 同上，作用于单个模型（重载后依然生效）；同时解除阻断该模型的配额作用域
 ```
 
 ### 管理
@@ -277,6 +277,11 @@ custom:       按 customOrder 中显式配置的 model@channel 顺序尝试
 
 ### 配额冷却
 
+> **升级提示：** 配额冷却**默认开启**。如需关闭，在 `pi-router.json` 中设置
+> `"quota": { "enabled": false }`（之后路由行为与以前一致：配额类失败使用别名冷却，
+> 并计入熔断器和健康状态）。若某个冷却看起来不对，用 `/router quota` 查看，
+> 再用 `/router quota clear <scope>`（或 `/router quota clear all`）在所有 pi 进程中解除。
+
 配额属于账号或模型家族，而不是某个路由别名。`router/expert`、`router/heavy`、
 `router/normal` 都优先使用同一个 Claude 订阅时，一次配额拒绝会同时冷却它们，
 时长正好是提供商给出的重置时间：
@@ -296,7 +301,9 @@ heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-
   或原生 Anthropic API 返回）。使用被拒窗口的 `reset`，并延长到其他已满的计划窗口
   （5h 已重置但 7d 仍满时，冷却到 7d 重置）。也会使用 Codex 的相对时间提示
   `Try again in ~N min`。普通 HTTP 429 + `Retry-After` 在开启
-  `failoverBudget.respectRetryAfter` 时按模型作用域冷却。bridge 错误文本里的
+  `failoverBudget.respectRetryAfter` 时按模型作用域冷却。只看最近一次响应（SDK 重试成功的
+  429 会被忽略），且只有失败本身是限流（429 / rate-limit 文本）时才使用：超时或连接错误
+  仍使用原本的短冷却。bridge 错误文本里的
   `resets 10:00:00` 没有日期和时区，从不解析。
 - **作用域**：5h / 7d / overage 窗口为 `account:<label>`（配置的标签）或
   `account:provider:<provider>`；每家族周窗口为 `<account>/family:opus|sonnet`
@@ -322,7 +329,12 @@ heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-
   作用域失效后，在下一个请求边界释放——新的用户轮次，或最后一条消息来自用户的请求
   （网关请求），不会在工具循环中途切换（超长自主工具循环有 30 分钟兜底释放）。
 - 普通 `Retry-After` 冷却属于短暂限流：到期后直接恢复使用该模型，不需要单次探测。
-- 配额失败不计入熔断器和健康状态。
+- 已被生效中的配额作用域覆盖的配额失败不计入熔断器和健康状态（路由在重置时恢复）。其他失败
+  照旧计入，包括 `quota.enabled=false` 时的配额类错误，以及没有重置信息的错误（如 OpenAI
+  `insufficient_quota`：保留别名冷却，多次失败后照常打开熔断）。
+- `/router reset`（all）清除所有配额作用域；`/router reset <model>` 清除阻断该模型路由的
+  配额作用域。作用域是共享的，因此同一账号/家族上的所有别名、所有 pi 进程都会一起解除。
+  `/router reset auto` 不动配额作用域。
 - 健康探测与摘要生成会跳过被配额阻断的账号。
 
 通过可选的顶层 `quota` 配置（所有字段可选）：
@@ -371,6 +383,9 @@ heavy / normal → 跳过 claude-bridge（skipped: quota）→ 直接走 openai-
 - 未知 claim 名按整个账号处理（只记录一次日志）。
 - `/router quota clear` 会在所有进程中解除共享的配额作用域，但它顺带清除的别名冷却只存在于
   内存中，因此只清除当前进程的；其他进程的别名冷却最多再保留 `failover.cooldownMs`。
+- 配额存储写入时会在主线程上同步等待文件锁（最多 150 ms）。只在配额状态变化时发生
+  （配额拒绝、到期探测、clear 或 reset），普通请求不会触发；但多进程争用时可能让 TUI
+  或其他流短暂卡顿。
 
 ### 上下文迁移
 
