@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-07
+
+### Fixed
+
+- Health probe failures no longer permanently occupy the circuit breaker half-open trial slot: a failed probe now releases the slot so later requests can retry.
+-  now actually bounds how long a probe can wait, and concurrent probes for the same target are single-flighted.
+
 ## [0.7.0] - 2026-12-05
 
 > **Upgrade note:** quota cooldowns are on by default. Set `"quota": { "enabled": false }` in `pi-router.json` to opt out (quota-class failures then use the alias cooldown and count toward the circuit breaker and health exactly as before). Inspect cooldowns with `/router quota` and lift one early with `/router quota clear <scope>` or `/router quota clear all` (every pi process sees the clear).
