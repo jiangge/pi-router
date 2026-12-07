@@ -19,7 +19,7 @@ export function registerProviderStreamAborter(
   return () => providerStreamAborters.delete(stream);
 }
 
-function abortProviderStream(stream: AssistantMessageEventStream): void {
+export function abortProviderStream(stream: AssistantMessageEventStream): void {
   providerStreamAborters.get(stream)?.();
 }
 

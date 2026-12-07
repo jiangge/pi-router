@@ -36,6 +36,7 @@ import {
 } from "./reliability/circuit-breaker.js";
 import {
   createLinkedAbortController,
+  abortProviderStream,
   getRouterTimeoutMs as resolveRouterTimeoutMs,
   getStreamEventFailure,
   isAbortError,
@@ -3937,6 +3938,7 @@ type RouterState = {
     probeMessage: string;
     timers: Map<string, NodeJS.Timeout>;
     initialTimers: Set<NodeJS.Timeout>;
+    inFlight: Set<string>;
     lastProbe: Map<string, HealthProbeResult>;
   };
 };
@@ -3974,6 +3976,7 @@ function createRouterState(): RouterState {
       probeMessage: "Red, green, yellow — just tell me which color you like best.",
       timers: new Map(),
       initialTimers: new Set(),
+      inFlight: new Set(),
       lastProbe: new Map(),
     },
   };
@@ -6875,6 +6878,26 @@ async function probeChannel(
   routeEntry: RouterRouteEntry,
   config: RouterConfig
 ): Promise<void> {
+  const healthProber = getHealthProber();
+  if (healthProber.inFlight.has(key)) {
+    debugLog(`[pi-router] Skipping probe for ${key} (probe already in flight)`);
+    return;
+  }
+
+  healthProber.inFlight.add(key);
+  try {
+    await probeChannelOnce(key, modelConfig, routeEntry, config);
+  } finally {
+    healthProber.inFlight.delete(key);
+  }
+}
+
+async function probeChannelOnce(
+  key: string,
+  modelConfig: RouterModelConfig,
+  routeEntry: RouterRouteEntry,
+  config: RouterConfig
+): Promise<void> {
   const modelId = modelConfig.id;
   const channel = routeEntry.channel;
   
@@ -6929,25 +6952,55 @@ async function probeChannel(
     };
     
     // Forward to provider with timeout
+    const probeAbort = new AbortController();
     const stream = forwardToProvider(targetModel, probeContext, {
       timeoutMs: getHealthProber().timeoutMs,
       maxRetries: 0,
+      signal: probeAbort.signal,
     }, config, modelConfig.id, false);
     
-    // Wait for first event
-    let gotResponse = false;
-    for await (const event of stream) {
-      if (event.type === "text_delta" || event.type === "text_start") {
-        gotResponse = true;
-        break;
+    try {
+      // Wait for the first response, with a local deadline because the
+      // provider-facing timeoutMs is intentionally removed by forwardToProvider.
+      const stopProbeStream = () => {
+        probeAbort.abort();
+        abortProviderStream(stream);
+        stream.end();
+      };
+      let gotResponse = false;
+      const firstResponse = (async () => {
+        for await (const event of stream) {
+          if (event.type === "text_delta" || event.type === "text_start") {
+            gotResponse = true;
+            break;
+          }
+          if (event.type === "error") {
+            throw new Error("Probe received error event");
+          }
+        }
+
+        if (!gotResponse) {
+          throw new Error("No response from probe");
+        }
+      })();
+      const timeoutMs = getHealthProber().timeoutMs;
+      let timeout: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          firstResponse,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              stopProbeStream();
+              reject(new Error(`Health probe timed out after ${timeoutMs}ms`));
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
       }
-      if (event.type === "error") {
-        throw new Error("Probe received error event");
-      }
-    }
-    
-    if (!gotResponse) {
-      throw new Error("No response from probe");
+    } finally {
+      probeAbort.abort();
+      abortProviderStream(stream);
     }
     
     const latencyMs = Date.now() - startTime;

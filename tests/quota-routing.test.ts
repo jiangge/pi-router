@@ -1016,6 +1016,36 @@ describe('diagnostics, commands and probes', () => {
     expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
     expect(state.circuitBreaker.circuits.get(ROUTE)?.state).toBe('closed');
   });
+
+  it('times out a hanging health probe and prevents same-route overlap (2)', async () => {
+    const allModels = [leaf(OPUS, 'claude-bridge')];
+    let probeOptions: any;
+    __testRunWithRouterState(state, () => __testSetCurrentModelRegistry({
+      getAvailable: () => allModels,
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'k' }),
+      getProvider: (provider: string) => ({
+        streamSimple: (model: any, _context: any, options: any) => {
+          calls.push(`${provider}/${model.id}`);
+          probeOptions = options;
+          return createAssistantMessageEventStream();
+        },
+      }),
+    }));
+    state.healthProber.timeoutMs = 10;
+    const config = baseConfig();
+    const entry = { modelId: 'expert', channel: 'claude-bridge', upstreamModelId: OPUS, routeKey: 'claude-bridge', label: 'claude-bridge', explicitModel: true };
+    const probe = () => __testRunWithRouterState(state, () => probeChannel('expert@claude-bridge', config.models[0], entry, config));
+
+    const first = probe();
+    await new Promise(resolve => setImmediate(resolve));
+    await probe();
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+    await first;
+
+    expect(probeOptions.signal.aborted).toBe(true);
+    expect(state.healthProber.inFlight.has('expert@claude-bridge')).toBe(false);
+    expect(state.healthProber.lastProbe.get('expert@claude-bridge')).toMatchObject({ success: false });
+  });
 });
 
 describe('quota config persistence', () => {
