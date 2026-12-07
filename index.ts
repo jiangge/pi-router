@@ -6893,6 +6893,14 @@ async function probeChannel(
     debugLog(`[pi-router] Skipping probe for ${key} (circuit breaker open)`);
     return;
   }
+
+  // A successful canAttemptChannel() call may have acquired the single
+  // half-open test slot. Keep that ownership separate from the probe result so
+  // a best-effort probe failure can release it without recording a route
+  // failure.
+  const circuitStatus = getCircuitBreaker().circuits.get(`${modelId}@${routeEntry.routeKey}`);
+  const acquiredHalfOpenProbe = circuitStatus?.state === "half-open" && circuitStatus.halfOpenInFlight === true;
+  let probeSucceeded = false;
   
   debugLog(`[pi-router] Probing ${key}...`);
   
@@ -6955,6 +6963,7 @@ async function probeChannel(
     // Update health status and circuit breaker
     updateHealthStatus(modelId, route.routeKey, true);
     recordCircuitOutcome(modelId, route.routeKey, true);
+    probeSucceeded = true;
     
     debugLog(`[pi-router] Probe ${key} succeeded (${latencyMs}ms)`);
     
@@ -6974,6 +6983,10 @@ async function probeChannel(
     });
     
     debugLog(`[pi-router] Probe ${key} failed (${latencyMs}ms):`, err);
+  } finally {
+    if (acquiredHalfOpenProbe && !probeSucceeded) {
+      releaseCircuitAttempt(modelId, routeEntry.routeKey);
+    }
   }
 }
 

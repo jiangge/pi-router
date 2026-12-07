@@ -983,6 +983,39 @@ describe('diagnostics, commands and probes', () => {
     expect(state.circuitBreaker.circuits.get(ROUTE)).toEqual(openCircuit);
     expect(store().scopeState(ACCOUNT)).toMatchObject({ state: 'expired', probing: true, entry: { probeOwner: 'live-probe' } });
   });
+
+  it('releases a half-open circuit slot when a health probe fails (1)', async () => {
+    const ROUTE = 'expert@claude-bridge#claude-opus-5-5';
+    const allModels = [leaf(OPUS, 'claude-bridge'), leaf('gpt-5', 'openai-codex')];
+    __testRunWithRouterState(state, () => __testSetCurrentModelRegistry({
+      getAvailable: () => allModels,
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'k' }),
+      getProvider: (provider: string) => ({
+        streamSimple: (model: any, _context: any, options: any) => {
+          calls.push(`${provider}/${model.id}`);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => { void behavior({ provider, model, options, stream }); });
+          return stream;
+        },
+      }),
+    }));
+    const config = baseConfig();
+    const entry = { modelId: 'expert', channel: 'claude-bridge', upstreamModelId: OPUS, routeKey: 'claude-bridge#claude-opus-5-5', label: 'claude-bridge', explicitModel: true };
+    const probe = () => __testRunWithRouterState(state, () => probeChannel('expert@claude-bridge', config.models[0], entry, config));
+
+    state.circuitBreaker.circuits.set(ROUTE, { state: 'open', failureCount: 5, lastFailureTime: 0, nextRetryTime: 0 });
+    behavior = ({ model, stream }) => failWith(stream, model, 'probe failed');
+    await probe();
+
+    expect(state.circuitBreaker.circuits.get(ROUTE)).toMatchObject({ state: 'open', halfOpenInFlight: false });
+    expect(state.circuitBreaker.circuits.get(ROUTE)!.nextRetryTime).toBeLessThanOrEqual(Date.now());
+
+    calls = [];
+    behavior = allSucceed;
+    await request(config, 'expert');
+    expect(calls).toEqual(['claude-bridge/claude-opus-5-5']);
+    expect(state.circuitBreaker.circuits.get(ROUTE)?.state).toBe('closed');
+  });
 });
 
 describe('quota config persistence', () => {
