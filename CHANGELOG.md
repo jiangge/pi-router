@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Health probe failures no longer permanently occupy the circuit breaker half-open trial slot: a failed probe now releases the slot so later requests can retry.
--  now actually bounds how long a probe can wait, and concurrent probes for the same target are single-flighted.
+- `healthProbe.timeoutMs` now actually bounds how long a probe can wait, and concurrent probes for the same target are single-flighted.
 
 ## [0.7.0] - 2026-12-05
 
